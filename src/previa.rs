@@ -30,6 +30,10 @@ const IID_FABRICA: GUID = g(0x00000001_0000_0000_C000_000000000046);
 const IID_FLUJO: GUID = g(0xB824B49D_22AC_4161_AC8A_9916E8FA3F7F);
 const IID_SITIO: GUID = g(0xFC4801A3_2BA9_11CF_A229_00AA003D7352);
 const IID_VENTANA: GUID = g(0x00000114_0000_0000_C000_000000000046);
+const IID_ITEM: GUID = g(0x7F73BE3F_FB79_493C_A6C7_7EE14E245841);
+const IID_ARCHIVO: GUID = g(0xB7D14566_0509_4CCE_A71F_0A554233BD9B);
+const IID_ISTREAM: GUID = g(0x0000000C_0000_0000_C000_000000000046);
+const BHID_STREAM: GUID = g(0x1CEBB3AB_7C10_499A_A417_92CA16C4CB83);
 
 const E_FAIL: i32 = 0x80004005_u32 as i32;
 const E_NOINTERFACE: i32 = 0x80004002_u32 as i32;
@@ -40,6 +44,50 @@ const SIN_AGREGAR: i32 = 0x80040110_u32 as i32; // CLASS_E_NOAGGREGATION
 /// Lo que se lee de un archivo como mucho, y de un Markdown lo que se le da formato: del resto, solo el principio.
 const TOPE: usize = 1 << 20;
 const TOPE_MD: usize = 256 << 10;
+
+/// La sonda de V0: qué interfaces contesta la Vista, dónde apunta y con qué clase se ofrece (una de prueba, para no
+/// tocar la vista previa de verdad).
+struct Sonda {
+    registro: Vec<std::path::PathBuf>,
+    flujo: bool,
+    item: bool,
+    archivo: bool,
+    clase: GUID,
+}
+
+thread_local!(static SONDA_V0: RefCell<Option<Sonda>> = const { RefCell::new(None) });
+
+/// `/sonda-vista <clase> <interfaces: f, i, a> <registro>…`: como `servir`, con la clase de prueba y apuntando.
+pub fn sondar(args: &[std::ffi::OsString]) {
+    let texto = |k: usize| args.get(k).and_then(|a| a.to_str()).unwrap_or_default().to_string();
+    let Ok(n) = u128::from_str_radix(&texto(0).replace(['{', '}', '-'], ""), 16) else { return };
+    let que = texto(1);
+    let registro = args.get(2..).unwrap_or(&[]).iter().filter(|a| *a != "-Embedding").map(std::path::PathBuf::from).collect();
+    SONDA_V0.with(|s| *s.borrow_mut() = Some(Sonda { registro, flujo: que.contains('f'), item: que.contains('i'), archivo: que.contains('a'), clase: g(n) }));
+    // Un fallo, a su registro: no al de Bloc de quien la lanza.
+    std::panic::set_hook(Box::new(|i| apuntar_sonda(&i.to_string())));
+    apuntar_sonda(&format!("empieza: interfaces {que}"));
+    servir();
+}
+
+fn apuntar_sonda(que: &str) {
+    use std::io::Write;
+    SONDA_V0.with(|s| {
+        let Some(s) = s.borrow().as_ref().map(|s| s.registro.clone()) else { return };
+        for r in s {
+            if let Some(d) = r.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            if std::fs::OpenOptions::new().create(true).append(true).open(&r).is_ok_and(|mut f| writeln!(f, "{que}").is_ok()) {
+                return;
+            }
+        }
+    });
+}
+
+fn en_sonda() -> bool {
+    SONDA_V0.with(|s| s.borrow().is_some())
+}
 
 /// Atiende al Explorador hasta que suelta la Vista y, después, cinco minutos más por si pide otra.
 pub fn servir() {
@@ -67,8 +115,14 @@ unsafe extern "system" fn con_ole(_: HWND, _: u32, id: usize, _: u32) {
 /// Las dos clases, para la próxima Vista (de una sola vez cada una: con una Vista viva, otra iría a otro proceso).
 fn ofrecer() {
     let mut fichas = [0u32; 2];
+    let prueba = SONDA_V0.with(|s| s.borrow().as_ref().map(|s| s.clase));
     for (k, f) in [&FABRICA_TEXTO, &FABRICA_MD].into_iter().enumerate() {
-        let clsid = if k == 0 { &CLSID_TEXTO } else { &CLSID_MD };
+        let clsid = match &prueba {
+            Some(c) if k == 0 => c,
+            Some(_) => continue,
+            None if k == 0 => &CLSID_TEXTO,
+            None => &CLSID_MD,
+        };
         unsafe { CoRegisterClassObject(clsid, f as *const Fabrica as *mut c_void, CLSCTX_LOCAL_SERVER, REGCLS_SINGLEUSE as u32, &mut fichas[k]) };
     }
     FICHAS.with(|x| x.set(fichas));
@@ -169,11 +223,14 @@ unsafe extern "system" fn crear(this: *mut c_void, fuera: *mut c_void, iid: *con
         vt_flujo: &VT_FLUJO,
         vt_sitio: &VT_SITIO,
         vt_ventana: &VT_VENTANA,
+        vt_item: &VT_ITEM,
+        vt_archivo: &VT_ARCHIVO,
         cuenta: Cell::new(1),
         md,
         padre: Cell::new(std::ptr::null_mut()),
         rect: Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }),
         flujo: RefCell::new(None),
+        ruta: RefCell::new(None),
         sitio: RefCell::new(None),
         ventana: Cell::new(LIBRE.with(|l| l.replace(std::ptr::null_mut()))),
     }));
@@ -188,7 +245,8 @@ unsafe extern "system" fn bloquear(_: *mut c_void, _: i32) -> i32 {
     0
 }
 
-// --- La Vista: cuatro tablas seguidas (IPreviewHandler, IInitializeWithStream, IObjectWithSite, IOleWindow) ---
+// --- La Vista: seis tablas seguidas (IPreviewHandler, IInitializeWithStream, IObjectWithSite, IOleWindow,
+// IInitializeWithItem, IInitializeWithFile) ---
 
 #[repr(C)]
 struct Vista {
@@ -196,12 +254,16 @@ struct Vista {
     vt_flujo: &'static VtFlujo,
     vt_sitio: &'static VtSitio,
     vt_ventana: &'static VtVentana,
+    vt_item: &'static VtItem,
+    vt_archivo: &'static VtArchivo,
     // Todo llega por el hilo de la ventana (apartamento de un hilo): sin candados.
     cuenta: Cell<u32>,
     md: bool,
     padre: Cell<HWND>,
     rect: Cell<RECT>,
     flujo: RefCell<Option<Com>>,
+    // La ruta del archivo, si el Explorador la da (IInitializeWithItem o IInitializeWithFile).
+    ruta: RefCell<Option<String>>,
     sitio: RefCell<Option<Com>>,
     ventana: Cell<HWND>,
 }
@@ -246,12 +308,30 @@ struct VtVentana {
     ayuda: unsafe extern "system" fn(*mut c_void, i32) -> i32,
 }
 
+#[repr(C)]
+struct VtItem {
+    qi: Qi,
+    mas: Cuenta,
+    menos: Cuenta,
+    iniciar: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32,
+}
+
+#[repr(C)]
+struct VtArchivo {
+    qi: Qi,
+    mas: Cuenta,
+    menos: Cuenta,
+    iniciar: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32,
+}
+
 static VT_PREVIA: VtPrevia = VtPrevia { qi: qi0, mas: mas0, menos: menos0, poner_ventana, poner_rect, ensenar, descargar, dar_foco, foco, atajo };
 static VT_FLUJO: VtFlujo = VtFlujo { qi: qi1, mas: mas1, menos: menos1, iniciar };
 static VT_SITIO: VtSitio = VtSitio { qi: qi2, mas: mas2, menos: menos2, poner: poner_sitio, dar: dar_sitio };
 static VT_VENTANA: VtVentana = VtVentana { qi: qi3, mas: mas3, menos: menos3, dar: dar_ventana, ayuda };
+static VT_ITEM: VtItem = VtItem { qi: qi4, mas: mas4, menos: menos4, iniciar: iniciar_item };
+static VT_ARCHIVO: VtArchivo = VtArchivo { qi: qi5, mas: mas5, menos: menos5, iniciar: iniciar_archivo };
 
-/// La Vista a partir del puntero a una de sus tablas (de la 0 a la 3).
+/// La Vista a partir del puntero a una de sus tablas (de la 0 a la 5).
 fn vista<'a>(this: *mut c_void, tabla: usize) -> &'a Vista {
     unsafe { &*((this as *mut usize).sub(tabla) as *const Vista) }
 }
@@ -259,18 +339,30 @@ fn vista<'a>(this: *mut c_void, tabla: usize) -> &'a Vista {
 fn qi_vista(v: &Vista, iid: *const GUID, salida: *mut *mut c_void) -> i32 {
     let iid = unsafe { &*iid };
     let base = v as *const Vista as *mut usize;
+    // Sin sonda, solo el flujo, como hasta la 1.4.
+    let (flujo, item, archivo) = SONDA_V0.with(|s| s.borrow().as_ref().map_or((true, false, false), |s| (s.flujo, s.item, s.archivo)));
     let k = if igual(iid, &IID_IUNKNOWN) || igual(iid, &IID_VISTA) {
         0
-    } else if igual(iid, &IID_FLUJO) {
+    } else if igual(iid, &IID_FLUJO) && flujo {
         1
     } else if igual(iid, &IID_SITIO) {
         2
     } else if igual(iid, &IID_VENTANA) {
         3
+    } else if igual(iid, &IID_ITEM) && item {
+        4
+    } else if igual(iid, &IID_ARCHIVO) && archivo {
+        5
     } else {
+        if en_sonda() {
+            apuntar_sonda(&format!("pide {} y no se da", nombre_iid(iid)));
+        }
         unsafe { *salida = std::ptr::null_mut() };
         return E_NOINTERFACE;
     };
+    if en_sonda() && k > 0 {
+        apuntar_sonda(&format!("pide {} y se da", nombre_iid(iid)));
+    }
     v.cuenta.set(v.cuenta.get() + 1);
     unsafe { *salida = base.add(k) as *mut c_void };
     0
@@ -286,6 +378,7 @@ unsafe fn soltar(this: *mut c_void) -> u32 {
         drop(unsafe { Box::from_raw(v as *const Vista as *mut Vista) });
         // Fuera de la ventana del Explorador antes de que la cierre (con ella se iría la nuestra).
         if !h.is_null() {
+            crate::vista::soltar();
             unsafe {
                 ShowWindow(h, SW_HIDE);
                 SetParent(h, std::ptr::null_mut());
@@ -318,6 +411,13 @@ cuentas!(qi0, mas0, menos0, 0);
 cuentas!(qi1, mas1, menos1, 1);
 cuentas!(qi2, mas2, menos2, 2);
 cuentas!(qi3, mas3, menos3, 3);
+cuentas!(qi4, mas4, menos4, 4);
+cuentas!(qi5, mas5, menos5, 5);
+
+fn nombre_iid(iid: &GUID) -> String {
+    let conocidas = [(IID_FLUJO, "IInitializeWithStream"), (IID_ITEM, "IInitializeWithItem"), (IID_ARCHIVO, "IInitializeWithFile"), (IID_SITIO, "IObjectWithSite"), (IID_VENTANA, "IOleWindow")];
+    conocidas.iter().find(|(g, _)| igual(g, iid)).map_or_else(|| format!("{:08X}-{:04X}-{:04X}", iid.data1, iid.data2, iid.data3), |(_, n)| n.to_string())
+}
 
 /// Lo de dentro, con un pánico como E_FAIL: uno que cruzara la llamada de Windows acabaría con el proceso.
 fn hecho(f: impl FnOnce() -> i32) -> i32 {
@@ -443,14 +543,30 @@ fn parar_resto() {
     RESTO.with(|r| *r.borrow_mut() = (Vec::new(), 0));
 }
 
+/// Lo que falta de un texto largo, ya: para editar, tiene que estar entero.
+pub fn poner_todo() {
+    let (t, desde) = RESTO.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    if desde < t.len() {
+        ventana::vista_anadir(&t[desde..]);
+    }
+}
+
 unsafe extern "system" fn ensenar(this: *mut c_void) -> i32 {
     hecho(|| {
         let v = vista(this, 0);
         // El flujo se suelta en cuanto se ha leído: el archivo se puede mover o borrar mientras se ve.
-        let Some(flujo) = v.flujo.borrow_mut().take() else { return E_FAIL };
+        let flujo = v.flujo.borrow_mut().take();
+        crate::vista::soltar();
+        let (bytes, nombre, completo) = match (flujo, v.ruta.borrow().clone()) {
+            (Some(f), _) => leer(&f),
+            (None, Some(r)) => leer_ruta(&r),
+            (None, None) => return E_FAIL,
+        };
         parar_resto();
-        let (bytes, nombre) = leer(&flujo);
-        drop(flujo);
+        if en_sonda() {
+            let ruta = v.ruta.borrow().clone().unwrap_or_else(|| "ninguna".into());
+            apuntar_sonda(&format!("enseña: {} bytes, nombre «{nombre}», ruta «{ruta}»", bytes.len()));
+        }
         let r = v.rect.get();
         match v.ventana.get() {
             h if h.is_null() => v.ventana.set(ventana::vista(v.padre.get(), &r)),
@@ -474,11 +590,14 @@ unsafe extern "system" fn ensenar(this: *mut c_void) -> i32 {
         };
         let t0 = std::time::Instant::now();
         let mut l = fichero::decodificar(&bytes);
+        let mut editable = completo;
         if binario(&l) {
+            editable = false;
             l = fichero::decodificar(t().no_es_texto.as_bytes());
             ventana::vista_cargar(l, false);
         } else if md {
             if l.texto.len() > TOPE_MD {
+                editable = false;
                 let corte = l.texto[..TOPE_MD].iter().rposition(|&c| c == 13).unwrap_or(TOPE_MD);
                 l.texto.truncate(corte);
             }
@@ -498,17 +617,12 @@ unsafe extern "system" fn ensenar(this: *mut c_void) -> i32 {
                 unsafe { SetTimer(std::ptr::null_mut(), 0, 0, Some(poner_resto)) };
             }
         }
+        crate::vista::leido(bytes, archivo.to_string(), md, editable);
         // Con un resto por poner, el texto entero será largo: también lento de colocar al cambiar de tamaño.
         let grande = RESTO.with(|r| !r.borrow().0.is_empty());
         LENTO.with(|x| x.set(grande || t0.elapsed().as_millis() > LENTO_MS));
         // Después de cargar: antes se vería un momento el archivo anterior con el nombre del nuevo.
         unsafe { ShowWindow(h, SW_SHOWNA) };
-        // Sonda de L5 (1.3), una vez por proceso y después de volver al Explorador: se quita al hacer la edición.
-        if SONDA.with(|x| x.borrow().is_none()) {
-            let sitio = v.sitio.borrow().as_ref().and_then(|s| s.pedir(&IID_IUNKNOWN));
-            SONDA.with(|x| *x.borrow_mut() = Some((sitio, nombre.clone())));
-            unsafe { SetTimer(std::ptr::null_mut(), 0, 500, Some(sondear)) };
-        }
         if !OLE.with(|o| o.replace(true)) {
             unsafe { SetTimer(std::ptr::null_mut(), 0, 1, Some(con_ole)) };
         }
@@ -523,6 +637,7 @@ unsafe extern "system" fn descargar(this: *mut c_void) -> i32 {
         parar_resto();
         let h = v.ventana.get();
         if !h.is_null() {
+            crate::vista::soltar();
             ventana::vista_parar();
             unsafe { ShowWindow(h, SW_HIDE) };
         }
@@ -566,6 +681,62 @@ unsafe extern "system" fn iniciar(this: *mut c_void, flujo: *mut c_void, _: u32)
     })
 }
 
+unsafe extern "system" fn iniciar_item(this: *mut c_void, item: *mut c_void, _: u32) -> i32 {
+    hecho(|| {
+        let v = vista(this, 4);
+        if item.is_null() {
+            return E_FAIL;
+        }
+        let i = std::mem::ManuallyDrop::new(Com(item));
+        let ruta = ruta_de_item(&i);
+        if en_sonda() {
+            apuntar_sonda(&format!("IInitializeWithItem: ruta {}", ruta.as_deref().unwrap_or("ninguna")));
+        }
+        // Sin ruta de disco (un .zip, un adjunto), el flujo que da el propio elemento.
+        if ruta.is_none() {
+            type Atar = unsafe extern "system" fn(*mut c_void, *mut c_void, *const GUID, *const GUID, *mut *mut c_void) -> i32;
+            let atar: Atar = unsafe { std::mem::transmute(i.metodo(3)) };
+            let mut p = std::ptr::null_mut();
+            let r = unsafe { atar(i.0, std::ptr::null_mut(), &BHID_STREAM, &IID_ISTREAM, &mut p) };
+            let Some(f) = Com::de(r, p) else { return E_FAIL };
+            *v.flujo.borrow_mut() = Some(f);
+        }
+        *v.ruta.borrow_mut() = ruta;
+        0
+    })
+}
+
+unsafe extern "system" fn iniciar_archivo(this: *mut c_void, ruta: *const u16, _: u32) -> i32 {
+    hecho(|| {
+        let v = vista(this, 5);
+        if ruta.is_null() {
+            return E_FAIL;
+        }
+        let n = (0..).take_while(|&i| unsafe { *ruta.add(i) } != 0).count();
+        let r = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ruta, n) });
+        if en_sonda() {
+            apuntar_sonda(&format!("IInitializeWithFile: ruta {r}"));
+        }
+        *v.ruta.borrow_mut() = Some(r);
+        0
+    })
+}
+
+/// La ruta de disco de un elemento del Shell, si la tiene.
+fn ruta_de_item(item: &Com) -> Option<String> {
+    type Nombre = unsafe extern "system" fn(*mut c_void, u32, *mut *mut u16) -> i32;
+    let nombre: Nombre = unsafe { std::mem::transmute(item.metodo(5)) };
+    let mut s = std::ptr::null_mut();
+    let r = unsafe { nombre(item.0, 0x8005_8000, &mut s) }; // SIGDN_FILESYSPATH
+    if r < 0 || s.is_null() {
+        return None;
+    }
+    let n = (0..).take_while(|&i| unsafe { *s.add(i) } != 0).count();
+    let ruta = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(s, n) });
+    unsafe { CoTaskMemFree(s as *const c_void) };
+    Some(ruta)
+}
+
 unsafe extern "system" fn poner_sitio(this: *mut c_void, sitio: *mut c_void) -> i32 {
     hecho(|| {
         let v = vista(this, 2);
@@ -605,67 +776,9 @@ unsafe extern "system" fn ayuda(_: *mut c_void, _: i32) -> i32 {
     E_NOTIMPL
 }
 
-// --- Sonda de L5 (1.3): para editar en la vista previa hace falta la ruta del archivo, y el flujo solo da el nombre.
-// Se apunta, una vez por proceso, el nombre que da el flujo y si la ruta sale del Explorador por el sitio (su vista de
-// carpeta y lo seleccionado). Solo pregunta; no cambia nada. ---
-
-thread_local!(static SONDA: RefCell<Option<(Option<Com>, String)>> = const { RefCell::new(None) });
-
-unsafe extern "system" fn sondear(_: HWND, _: u32, id: usize, _: u32) {
-    unsafe { KillTimer(std::ptr::null_mut(), id) };
-    let Some((sitio, nombre)) = SONDA.with(|x| x.borrow_mut().as_mut().map(|(s, n)| (s.take(), n.clone()))) else { return };
-    // Sin el nombre ni la ruta: solo si se sacan y si son del mismo archivo.
-    let ultimo = |s: &str| s.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
-    let por_sitio = match sitio.as_ref().map_or(Err("sin sitio".to_string()), ruta_por_sitio) {
-        Ok(r) if ultimo(&r) == ultimo(&nombre) => "la ruta del mismo archivo".to_string(),
-        Ok(_) => "una ruta de otro archivo".to_string(),
-        Err(e) => e,
-    };
-    let flujo = if nombre.is_empty() {
-        "no da nombre"
-    } else if nombre.contains(['\\', '/']) {
-        "da la ruta entera"
-    } else {
-        "da solo el nombre"
-    };
-    crate::w::apuntar(&format!("Vista previa (prueba para editar en ella): el flujo {flujo}; por el Explorador, {por_sitio}"));
-}
-
-fn ruta_por_sitio(sitio: &Com) -> Result<String, String> {
-    type Servicio = unsafe extern "system" fn(*mut c_void, *const GUID, *const GUID, *mut *mut c_void) -> i32;
-    type Seleccion = unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> i32;
-    type Elemento = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-    type Nombre = unsafe extern "system" fn(*mut c_void, u32, *mut *mut u16) -> i32;
-    let servicios = sitio.pedir(&g(0x6D5140C1_7436_11CE_8034_00AA006009FA)).ok_or("sin IServiceProvider")?;
-    let pedir: Servicio = unsafe { std::mem::transmute(servicios.metodo(3)) };
-    let mut p = std::ptr::null_mut();
-    // SID_STopLevelBrowser, IShellBrowser
-    let r = unsafe { pedir(servicios.0, &g(0x4C96BE40_915C_11CF_99D3_00AA004AE837), &g(0x000214E2_0000_0000_C000_000000000046), &mut p) };
-    let navegador = Com::de(r, p).ok_or(format!("sin IShellBrowser ({r:#x})"))?;
-    let vista = navegador.dar(15).ok_or("sin la vista de carpeta")?; // QueryActiveShellView
-    let carpeta = vista.pedir(&g(0x1AF3A467_214F_4298_908E_06B03E0B39F9)).ok_or("sin IFolderView2")?;
-    let seleccion: Seleccion = unsafe { std::mem::transmute(carpeta.metodo(32)) };
-    let mut p = std::ptr::null_mut();
-    let r = unsafe { seleccion(carpeta.0, 0, &mut p) };
-    let lista = Com::de(r, p).ok_or(format!("sin selección ({r:#x})"))?;
-    let elemento: Elemento = unsafe { std::mem::transmute(lista.metodo(8)) };
-    let mut p = std::ptr::null_mut();
-    let r = unsafe { elemento(lista.0, 0, &mut p) };
-    let item = Com::de(r, p).ok_or(format!("sin el primero ({r:#x})"))?;
-    let nombre: Nombre = unsafe { std::mem::transmute(item.metodo(5)) };
-    let mut s = std::ptr::null_mut();
-    let r = unsafe { nombre(item.0, 0x8005_8000, &mut s) }; // SIGDN_FILESYSPATH
-    if r < 0 || s.is_null() {
-        return Err(format!("sin ruta de disco ({r:#x})"));
-    }
-    let n = (0..).take_while(|&i| unsafe { *s.add(i) } != 0).count();
-    let ruta = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(s, n) });
-    unsafe { CoTaskMemFree(s as *const c_void) };
-    Ok(ruta)
-}
-
-/// Lo que da el flujo, hasta TOPE y cortado en un salto de línea si no cabe entero, y el nombre del archivo.
-fn leer(flujo: &Com) -> (Vec<u8>, String) {
+/// Lo que da el flujo, hasta TOPE y cortado en un salto de línea si no cabe entero, el nombre del archivo y si está
+/// entero.
+fn leer(flujo: &Com) -> (Vec<u8>, String, bool) {
     type Leer = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32) -> i32;
     type Datos = unsafe extern "system" fn(*mut c_void, *mut [u64; 10], u32) -> i32;
     let leer: Leer = unsafe { std::mem::transmute(flujo.metodo(3)) };
@@ -682,20 +795,7 @@ fn leer(flujo: &Com) -> (Vec<u8>, String) {
             break;
         }
     }
-    if !entero || b.len() >= TOPE {
-        b.truncate(TOPE);
-        // Hasta el último salto: ni media letra ni media línea. En UTF-16 (con marca o sin ella) el salto es 0A 00, en
-        // posición par. Si el último cae lejos (una línea enorme), se corta donde cae, en par si es UTF-16.
-        let par = b.len() & !1;
-        let utf16 = b.starts_with(&[0xFF, 0xFE]) || crate::fichero::parece_utf16(&b[..par]) == Some(false);
-        let salto = if utf16 {
-            (0..par).step_by(2).rev().find(|&k| b[k] == b'\n' && b[k + 1] == 0).map(|k| k + 2)
-        } else {
-            b.iter().rposition(|&c| c == b'\n').map(|k| k + 1)
-        };
-        let fin = salto.filter(|&f| f + (64 << 10) >= b.len()).unwrap_or(if utf16 { par } else { b.len() });
-        b.truncate(fin);
-    }
+    let completo = cortar(&mut b, entero);
     // STATSTG (80 bytes, alineado a 8): el nombre va al principio, en memoria de COM.
     let mut st = [0u64; 10];
     let nombre = if unsafe { datos(flujo.0, &mut st, 0) } >= 0 {
@@ -711,7 +811,36 @@ fn leer(flujo: &Com) -> (Vec<u8>, String) {
     } else {
         String::new()
     };
-    (b, nombre)
+    (b, nombre, completo)
+}
+
+/// Lo mismo que `leer`, por la ruta. El archivo se abre dejando a los demás leer, escribir y borrarlo.
+fn leer_ruta(ruta: &str) -> (Vec<u8>, String, bool) {
+    use std::io::Read;
+    let mut b = Vec::new();
+    let entero = std::fs::File::open(ruta).and_then(|f| f.take(TOPE as u64 + 1).read_to_end(&mut b)).is_ok() && b.len() <= TOPE;
+    let completo = cortar(&mut b, entero);
+    (b, ruta.to_string(), completo)
+}
+
+/// Lo que no cabe entero, hasta TOPE y cortado en un salto de línea. Falso si se ha cortado.
+fn cortar(b: &mut Vec<u8>, entero: bool) -> bool {
+    if !entero || b.len() >= TOPE {
+        b.truncate(TOPE);
+        // Hasta el último salto: ni media letra ni media línea. En UTF-16 (con marca o sin ella) el salto es 0A 00, en
+        // posición par. Si el último cae lejos (una línea enorme), se corta donde cae, en par si es UTF-16.
+        let par = b.len() & !1;
+        let utf16 = b.starts_with(&[0xFF, 0xFE]) || crate::fichero::parece_utf16(&b[..par]) == Some(false);
+        let salto = if utf16 {
+            (0..par).step_by(2).rev().find(|&k| b[k] == b'\n' && b[k + 1] == 0).map(|k| k + 2)
+        } else {
+            b.iter().rposition(|&c| c == b'\n').map(|k| k + 1)
+        };
+        let fin = salto.filter(|&f| f + (64 << 10) >= b.len()).unwrap_or(if utf16 { par } else { b.len() });
+        b.truncate(fin);
+        return false;
+    }
+    true
 }
 
 /// Nulos (sin ser UTF-16) o más de un 1 % de caracteres de control: no es texto.

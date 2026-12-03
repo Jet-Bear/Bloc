@@ -34,6 +34,7 @@ const BLOC: &str = r"Software\Bloc";
 const CLASES: &str = r"Software\Classes";
 const DESINSTALAR: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Bloc";
 const INICIO: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const GUARDIA: &str = "Bloc.Guardia";
 /// Las de siempre; la página de elegir añade las que el Bloc de notas de Windows abre en cada PC (`de_notas`).
 pub const EXTENSIONES: [&str; 14] = [".txt", ".md", ".markdown", ".log", ".ini", ".inf", ".csv", ".json", ".xml", ".ps1", ".psd1", ".psm1", ".scp", ".wtx"];
 
@@ -56,6 +57,14 @@ fn en_registro(ruta: &str) -> Vec<u16> {
 
 fn menu_inicio() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\Start Menu\Programs\Bloc.lnk"))
+}
+
+/// El acceso de la nota rápida (N3), junto al de Bloc y con el nombre en el idioma de cuando se puso: se apunta para
+/// quitarlo aunque luego cambie el idioma.
+fn acceso_nota() -> Option<PathBuf> {
+    let dir = menu_inicio()?.parent()?.to_path_buf();
+    let apuntado = leer(BLOC, "AccesoNota").map(PathBuf::from).filter(|p| p.parent() == Some(dir.as_path()));
+    Some(apuntado.unwrap_or_else(|| dir.join(format!("{}.lnk", t().nueva_nota_con))))
 }
 
 /// Si no coinciden tal cual, resueltas: la misma ruta puede llegar escrita de otra forma (nombres cortos).
@@ -206,13 +215,18 @@ fn instalar_nuevo(yo: &Path, destino: &Path, mia: Option<u64>, args: &[OsString]
 fn actualizar_preguntando(yo: &Path, destino: &Path, mia: u64, suya: u64, args: &[OsString]) -> io::Result<()> {
     let t = t();
     let mut texto = con(&con(t.actualizar_texto, texto_version(suya)), texto_version(mia));
+    // La guardia y sus sesiones tienen abierto Bloc.exe sin que se vea: no son «Bloc abierto».
+    crate::guardia::cerrar();
     if en_uso(destino) {
         texto = format!("{texto}\n\n{}", t.actualizar_abierto);
     }
     let paginas = [Pagina::nueva(t.actualizar_titulo, Some(&texto), &[(SI, t.actualizar_si)], TDCBF_CANCEL_BUTTON)];
     let (desde, a) = (yo.to_path_buf(), destino.to_path_buf());
     match dialogo(&paginas, move || poner_en(&desde, &a))? {
-        IDCANCEL => Ok(()),
+        IDCANCEL => {
+            poner_guardia();
+            Ok(())
+        }
         _ => abrir(destino, true, args),
     }
 }
@@ -236,11 +250,31 @@ fn abrir(exe: &Path, instalado: bool, args: &[OsString]) -> io::Result<()> {
     orden.args(args).spawn().map(drop)
 }
 
+/// winget (M9): lo que hace el instalador con lo que marca de entrada, sin enseñar nada. 0 si queda instalado.
+pub fn silencioso() -> i32 {
+    let (Some(destino), Ok(yo)) = (destino(), std::env::current_exe()) else { return 1 };
+    if es(&yo, &destino) {
+        return 0;
+    }
+    let nuevo = !destino.exists();
+    if !iguales(&yo, &destino)
+        && let Err(e) = poner_en(&yo, &destino)
+    {
+        apuntar(&format!("No se ha podido instalar: {e}"));
+        return 1;
+    }
+    if nuevo {
+        aplicar(&eleccion().0);
+    }
+    0
+}
+
 fn poner_en(yo: &Path, destino: &Path) -> io::Result<()> {
     std::fs::create_dir_all(destino.parent().unwrap_or(Path::new(".")))?;
     cambiar(&copia(yo, destino)?, destino)?;
     // Solo al instalar o actualizar: avisar al Explorador le hace rehacer los iconos.
     registrar(destino, yo);
+    poner_guardia();
     Ok(())
 }
 
@@ -255,6 +289,7 @@ fn copia(desde: &Path, destino: &Path) -> io::Result<PathBuf> {
 /// Un Bloc abierto no deja sobrescribir su .exe, pero sí cambiarle el nombre; si el apartado de antes sigue abierto,
 /// otro nombre.
 fn cambiar(tmp: &Path, destino: &Path) -> io::Result<()> {
+    crate::guardia::cerrar();
     let mut viejo = destino.with_extension("exe.viejo");
     if destino.exists() {
         let _ = std::fs::remove_file(&viejo);
@@ -355,9 +390,19 @@ pub fn buscar_actualizacion(ventana: HWND) {
                             anotar(BLOC, Some("Editar"), "1");
                             poner_editar(&exe, true, &abrir.iter().map(String::as_str).collect::<Vec<_>>());
                         }
-                        if poner_vistas(&exe, &vista) || nuevo {
+                        // Lo de N3 llegó en la 1.5, igual: la primera vez, puesto.
+                        let nueva = leer(BLOC, "Nueva").is_none();
+                        if nueva {
+                            anotar(BLOC, Some("Nueva"), "1");
+                            poner_nueva(&exe, true);
+                        }
+                        if leer(BLOC, "Atajo").is_none() {
+                            poner_atajo(ATAJO);
+                        }
+                        if poner_vistas(&exe, &vista) || nuevo || nueva {
                             unsafe { SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null()) };
                         }
+                        poner_guardia();
                     }
                 }
                 // Sin la entrada de Aplicaciones instaladas, se está desinstalando: no se vuelve a registrar nada.
@@ -415,6 +460,7 @@ fn actualizar() -> Option<u64> {
     }
     cambiar(&tmp, &destino).ok()?;
     entrada(&destino, Some(nueva));
+    poner_guardia();
     Some(nueva)
 }
 
@@ -552,8 +598,14 @@ unsafe extern "system" fn al_dialogo(h: HWND, aviso: i32, wp: WPARAM, _: LPARAM,
 
 /// «Bloc.exe /desinstalar», desde Configuración › Aplicaciones instaladas. La configuración (%APPDATA%\Bloc) se queda,
 /// como en casi todos los programas.
-pub fn desinstalar() {
+pub fn desinstalar(silencioso: bool) {
     let Some(destino) = destino() else { return };
+    // winget: sin preguntar y sin el aviso de administrador (el certificado, si se puso, se queda).
+    if silencioso {
+        quitar_todo();
+        borrar_carpeta(destino.parent().unwrap_or(Path::new(".")), paquete_puesto());
+        return;
+    }
     let t = t();
     let paginas = [
         Pagina::nueva(t.desinstalar_titulo, Some(t.desinstalar_texto), &[(SI, t.desinstalar_si)], TDCBF_CANCEL_BUTTON),
@@ -579,15 +631,19 @@ pub fn desinstalar() {
 
 /// Lo que pone registrar, la lista de la barra de tareas y el acceso del menú Inicio.
 fn quitar_todo() {
-    // Antes de quitar Software\Bloc, donde están las elegidas.
+    crate::guardia::cerrar();
+    // Antes de quitar Software\Bloc, donde están las elegidas y el nombre del acceso de la nota rápida.
     let exts = conocidas();
+    let nota = acceso_nota();
     quitar_lista();
     if let Some(exe) = destino() {
         poner_vistas(&exe, &[]);
         poner_editar(&exe, false, &[]);
+        poner_nueva(&exe, false);
     }
     quitar_menu_corto();
     quitar_valor(INICIO, "Bloc");
+    quitar_valor(INICIO, GUARDIA);
     for c in [r"Applications\Bloc.exe", "Bloc.Texto", "Bloc.Markdown"] {
         quitar(&format!(r"{CLASES}\{c}"));
     }
@@ -597,7 +653,7 @@ fn quitar_todo() {
     for ext in exts {
         quitar_abrir(&ext);
     }
-    if let Some(lnk) = menu_inicio() {
+    for lnk in [menu_inicio(), nota].into_iter().flatten() {
         let _ = std::fs::remove_file(lnk);
     }
     unsafe { SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null()) };
@@ -648,6 +704,10 @@ pub fn valor(nombre: &str) -> Option<String> {
 
 pub fn poner_valor(nombre: &str, valor: &str) {
     anotar(BLOC, Some(nombre), valor);
+}
+
+pub fn borrar_valor(nombre: &str) {
+    quitar_valor(BLOC, nombre);
 }
 
 fn anotar(ruta: &str, nombre: Option<&str>, valor: &str) {
@@ -746,6 +806,10 @@ fn valores(ruta: &str) -> Vec<(String, String)> {
     v
 }
 
+fn existe(ruta: &str) -> bool {
+    abierta(ruta).map(|k| unsafe { RegCloseKey(k) }).is_some()
+}
+
 /// Las claves de los tipos de archivo pueden ser también de otros programas: solo se quitan si quedan vacías.
 fn quitar_si_vacia(ruta: &str) {
     let Some(k) = abierta(ruta) else { return };
@@ -773,6 +837,8 @@ fn entrada(exe: &Path, version: Option<u64>) {
     }
     poner(k, Some("DisplayIcon"), &format!("{e},0"));
     poner(k, Some("UninstallString"), &format!("\"{e}\" /desinstalar"));
+    poner(k, Some("QuietUninstallString"), &format!("\"{e}\" /desinstalar /silencioso"));
+    poner(k, Some("Publisher"), "Jet-Bear");
     if let Some(d) = exe.parent() {
         poner(k, Some("InstallLocation"), &d.display().to_string());
     }
@@ -790,7 +856,8 @@ fn registrar(exe: &Path, origen: &Path) {
     // Como aplicación con sus tipos de archivo: así sale en «Aplicaciones predeterminadas», con el botón que la pone
     // para todos de una vez.
     let texto = t().filtro_texto.split(" (").next().unwrap_or("Texto");
-    for (tipo, nombre) in [("Bloc.Texto", texto), ("Bloc.Markdown", "Markdown")] {
+    // El de Markdown es también el que enseña Nuevo (N3).
+    for (tipo, nombre) in [("Bloc.Texto", texto), ("Bloc.Markdown", t().documento_md)] {
         anotar(&format!(r"{CLASES}\{tipo}"), None, nombre);
         anotar(&format!(r"{CLASES}\{tipo}\DefaultIcon"), None, &icono);
         anotar(&format!(r"{CLASES}\{tipo}\shell\open\command"), None, &abrir);
@@ -807,10 +874,15 @@ fn registrar(exe: &Path, origen: &Path) {
     // Para buscar ahí las versiones nuevas.
     anotar(BLOC, Some("Origen"), &universal(origen).to_string_lossy());
     entrada(exe, version_de(exe));
-    if let Some(lnk) = menu_inicio()
-        && !lnk.exists()
-    {
-        acceso_directo(exe, &lnk);
+    let atajo = atajo();
+    anotar(BLOC, Some("Atajo"), &atajo.to_string());
+    if let Some(lnk) = menu_inicio() {
+        if !lnk.exists() {
+            acceso_directo(exe, &lnk, None);
+        }
+        if lnk.exists() {
+            poner_acceso_nota(exe, atajo);
+        }
     }
     unsafe { SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null()) }; // que el Explorador vea el «Abrir con» nuevo
 }
@@ -825,6 +897,8 @@ pub struct Eleccion {
     pub inicio: bool,
     /// «Editar con Bloc» en el menú del botón derecho.
     pub editar: bool,
+    /// «Nueva nota con Bloc» en el fondo de las carpetas y «Documento Markdown» en Nuevo (N3).
+    pub nueva: bool,
 }
 
 /// Una extensión que Bloc acepta en el registro: corta y sin nada raro.
@@ -868,9 +942,10 @@ pub fn eleccion() -> (Eleccion, bool) {
                 abrir.push(e.clone());
                 vista.push(e.clone());
             }
-            (Eleccion { todas, abrir, vista, inicio: leer(INICIO, "Bloc").is_some(), editar: leer(BLOC, "Editar").as_deref() != Some("0") }, true)
+            let si = |nombre: &str| leer(BLOC, nombre).as_deref() != Some("0");
+            (Eleccion { todas, abrir, vista, inicio: leer(INICIO, "Bloc").is_some(), editar: si("Editar"), nueva: si("Nueva") }, true)
         }
-        _ => (Eleccion { todas, abrir: de_entrada.clone(), vista: de_entrada, inicio: true, editar: true }, false),
+        _ => (Eleccion { todas, abrir: de_entrada.clone(), vista: de_entrada, inicio: true, editar: true, nueva: true }, false),
     }
 }
 
@@ -984,11 +1059,14 @@ pub fn aplicar(e: &Eleccion) {
     anotar(BLOC, Some("Editar"), if e.editar { "1" } else { "0" });
     let abrir: Vec<&str> = e.abrir.iter().map(String::as_str).collect();
     poner_editar(&exe, e.editar, &abrir);
+    anotar(BLOC, Some("Nueva"), if e.nueva { "1" } else { "0" });
+    poner_nueva(&exe, e.nueva);
     if e.inicio {
         anotar(INICIO, Some("Bloc"), &format!("\"{}\"", exe.display()));
     } else {
         quitar_valor(INICIO, "Bloc");
     }
+    poner_guardia();
     unsafe { SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null()) }; // SHCNE_ASSOCCHANGED
 }
 
@@ -1019,6 +1097,38 @@ pub fn en_menu(ext: Option<&str>) -> bool {
 
 pub fn inicio_con_windows() -> bool {
     leer(INICIO, "Bloc").is_some()
+}
+
+/// La casilla «Editar en la vista previa» de Opciones: marcada mientras no se quite.
+pub fn editar_vista() -> bool {
+    leer(BLOC, "EditarVista").as_deref() != Some("0")
+}
+
+pub fn poner_editar_vista(si: bool) {
+    anotar(BLOC, Some("EditarVista"), if si { "1" } else { "0" });
+    poner_guardia();
+}
+
+/// Las extensiones con la vista previa de Bloc.
+pub fn vistas() -> Vec<String> {
+    lista("Vista").unwrap_or_default()
+}
+
+/// V0 (1.5): la guardia (guardia.rs) arranca con Windows mientras haya alguna vista previa de Bloc y la casilla esté
+/// marcada; si no, fuera de Run, y cerrada.
+fn poner_guardia() {
+    match destino().filter(|exe| exe.exists()) {
+        Some(exe) if editar_vista() && !vistas().is_empty() => {
+            poner_si(INICIO, GUARDIA, &format!("\"{}\" /guardia", exe.display()));
+            if !crate::guardia::viva() {
+                crate::guardia::arrancar(&exe);
+            }
+        }
+        _ => {
+            quitar_valor(INICIO, GUARDIA);
+            crate::guardia::cerrar();
+        }
+    }
 }
 
 // --- La vista previa del Explorador (previa.rs) ---
@@ -1426,6 +1536,87 @@ fn poner_editar(exe: &Path, si: bool, exts: &[&str]) {
     }
 }
 
+// --- N3: «Nueva nota con Bloc» en el fondo de las carpetas y del escritorio, y «Documento Markdown» en Nuevo ---
+
+/// Lo que Bloc ha cambiado para Nuevo, con lo que había antes (vacío si no había) para devolverlo.
+const NUEVO: &str = r"Software\Bloc\Nuevo";
+const FONDOS: [&str; 2] = [r"Directory\Background\shell", r"DesktopBackground\Shell"];
+const MD: &str = r"Software\Classes\.md";
+
+/// Con `si`, lo pone; sin `si`, todo como estaba.
+fn poner_nueva(exe: &Path, si: bool) {
+    for base in FONDOS {
+        let v = format!(r"{CLASES}\{base}\Bloc.Nota");
+        if si {
+            anotar(&v, Some("MUIVerb"), t().nueva_nota_con);
+            anotar(&v, Some("Icon"), &format!("{},0", exe.display()));
+            // Con el punto detrás: en la raíz de una unidad, «"C:\"» llegaría como «C:"».
+            anotar(&format!(r"{v}\command"), None, &format!("\"{}\" /nota-en \"%V.\"", exe.display()));
+        } else {
+            quitar(&v);
+            quitar_vacias(&format!(r"{CLASES}\{base}"));
+        }
+    }
+    let shellnew = format!(r"{MD}\ShellNew");
+    let mio = |v: &str| v.eq_ignore_ascii_case("Bloc.Markdown");
+    if si {
+        // Nuevo enseña el nombre del tipo de la extensión: con el de Bloc, «Documento Markdown» en su idioma.
+        match leer(MD, "").as_deref() {
+            Some(a) if !mio(a) => anotar(NUEVO, Some(MD), a),
+            None if leer(NUEVO, MD).is_none() => anotar(NUEVO, Some(MD), ""),
+            _ => {}
+        }
+        poner_si(MD, "", "Bloc.Markdown");
+        // El Nuevo que haya puesto otro programa se queda.
+        if leer(NUEVO, &shellnew).is_some() || !existe(&shellnew) {
+            anotar(NUEVO, Some(&shellnew), "");
+            anotar(&shellnew, Some("NullFile"), "");
+            anotar(&shellnew, Some("ItemName"), t().documento_md);
+        }
+    } else {
+        if leer(NUEVO, &shellnew).is_some() {
+            quitar(&shellnew);
+        }
+        if let Some(antes) = leer(NUEVO, MD) {
+            devolver(MD, &antes, mio);
+        }
+        quitar(NUEVO);
+    }
+}
+
+// --- La nota rápida (N3): el atajo de teclado del acceso del menú Inicio ---
+
+/// Como lo guarda el acceso directo: la tecla en el byte bajo y en el alto Mayús (1), Ctrl (2) y Alt (4). De entrada,
+/// Ctrl+Alt+Mayús+N.
+pub const ATAJO: u16 = 0x074E;
+
+/// El elegido en Opciones o, si no, el de entrada.
+pub fn atajo() -> u16 {
+    leer(BLOC, "Atajo").and_then(|a| a.parse().ok()).unwrap_or(ATAJO)
+}
+
+/// Con dos modificadores o más: con uno solo choca con los atajos de los programas (o quita la tecla al escribir). Y
+/// Ctrl+Alt sin Mayús es AltGr en el teclado español.
+pub fn atajo_vale(a: u16) -> bool {
+    let m = a >> 8 & 7;
+    a & 0xFF != 0 && m.count_ones() >= 2 && m != 6
+}
+
+/// Lo guarda y lo pone en el acceso de la nota rápida, si está el de Bloc en el menú Inicio.
+pub fn poner_atajo(a: u16) {
+    anotar(BLOC, Some("Atajo"), &a.to_string());
+    if let (Some(exe), Some(_)) = (destino(), menu_inicio().filter(|l| l.exists())) {
+        poner_acceso_nota(&exe, a);
+    }
+}
+
+fn poner_acceso_nota(exe: &Path, a: u16) {
+    if let Some(lnk) = acceso_nota() {
+        acceso_directo(exe, &lnk, Some(a));
+        anotar(BLOC, Some("AccesoNota"), &lnk.to_string_lossy());
+    }
+}
+
 // --- COM a mano: solo las funciones que hacen falta de cada interfaz, por su número en la tabla ---
 
 const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_C000_000000000046);
@@ -1450,12 +1641,28 @@ fn enlace(exe: &Path, descripcion: &str) -> Option<Com> {
     Some(l)
 }
 
-fn acceso_directo(exe: &Path, lnk: &Path) {
-    let Some(l) = enlace(exe, t().descripcion) else { return };
+/// Sin `atajo`, el de Bloc. Con él, el de la nota rápida: lo atiende Windows aunque Bloc esté cerrado, y abre una nota
+/// en blanco sin reabrir lo de la última vez; si ya está, se carga y solo cambia eso. IShellLinkW: 13 SetHotkey;
+/// IPersistFile: 5 Load, 6 Save.
+fn acceso_directo(exe: &Path, lnk: &Path, atajo: Option<u16>) {
+    let Some(l) = enlace(exe, if atajo.is_some() { t().nueva_nota_ayuda } else { t().descripcion }) else { return };
     let Some(f) = l.pedir(&IID_IPERSIST_FILE) else { return };
+    let cargar: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32 = unsafe { std::mem::transmute(f.metodo(5)) };
     let guardar: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32 = unsafe { std::mem::transmute(f.metodo(6)) };
+    let tecla: unsafe extern "system" fn(*mut c_void, u16) -> i32 = unsafe { std::mem::transmute(l.metodo(13)) };
     let r = ws_os(lnk.as_os_str());
-    unsafe { guardar(f.0, r.as_ptr(), 1) };
+    if let Some(a) = atajo {
+        if lnk.exists() && unsafe { cargar(f.0, r.as_ptr(), 0) } < 0 {
+            return;
+        }
+        l.texto(11, &ws("/nota"));
+        unsafe { tecla(l.0, a) };
+    }
+    unsafe {
+        if guardar(f.0, r.as_ptr(), 1) >= 0 {
+            SHChangeNotify(0x2000, 0x0005, r.as_ptr().cast(), std::ptr::null()); // SHCNE_UPDATEITEM, SHCNF_PATHW
+        }
+    }
 }
 
 #[repr(C)]

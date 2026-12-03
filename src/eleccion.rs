@@ -34,6 +34,8 @@ const INICIO_ETIQUETA: i32 = 334;
 // Cada casilla suelta va seguida de su etiqueta.
 const EDITAR: i32 = 335;
 const EDITAR_ETIQUETA: i32 = 336;
+const NUEVA: i32 = 337;
+const NUEVA_ETIQUETA: i32 = 338;
 const SS_NOPREFIX: u32 = 0x80;
 const SS_NOTIFY: u32 = 0x100;
 const SS_ENDELLIPSIS: u32 = 0x4000;
@@ -61,7 +63,7 @@ struct Datos<'a> {
 
 /// Las casillas son solo el cuadro: con su texto, Windows lo pinta negro en modo noche. El texto va en una etiqueta al
 /// lado, y la casilla lo lleva igual para los lectores de pantalla.
-fn casilla(p: &mut Plantilla, nombre: &str, id: i32) {
+pub(crate) fn casilla(p: &mut Plantilla, nombre: &str, id: i32) {
     p.control(BOTON, nombre, id, WS_TABSTOP | BS_AUTOCHECKBOX as u32 | BS_NOTIFY as u32, 0, 0, 0, 0);
 }
 
@@ -85,7 +87,7 @@ pub fn preguntar(padre: HWND, noche: bool, e: &mut Eleccion, ahora: &[String]) -
         casilla(&mut p, &format!("{}: {ext}", t.col_abrir), CASILLA_ABRIR + i);
         casilla(&mut p, &format!("{}: {ext}", t.col_vista), CASILLA_VISTA + i);
     }
-    for (id, texto) in [(INICIO, t.inicio_windows), (EDITAR, t.editar_menu)] {
+    for (id, texto) in [(INICIO, t.inicio_windows), (EDITAR, t.editar_menu), (NUEVA, t.nueva_menu)] {
         p.control(ESTATICO, texto, id + 1, SS_NOPREFIX | SS_NOTIFY, 0, 0, 0, 0);
         casilla(&mut p, texto, id);
     }
@@ -129,7 +131,7 @@ fn datos(h: HWND) -> Option<&'static mut Datos<'static>> {
 }
 
 fn es_casilla(id: i32) -> bool {
-    (CASILLA_ABRIR..NOMBRE).contains(&id) || matches!(id, INICIO | EDITAR)
+    (CASILLA_ABRIR..NOMBRE).contains(&id) || matches!(id, INICIO | EDITAR | NUEVA)
 }
 
 fn marcada(h: HWND, id: i32) -> bool {
@@ -144,6 +146,7 @@ fn leer(h: HWND, d: &mut Datos) {
     d.e.vista = vista;
     d.e.inicio = marcada(h, INICIO);
     d.e.editar = marcada(h, EDITAR);
+    d.e.nueva = marcada(h, NUEVA);
 }
 
 fn colores(d: &Datos) -> (u32, u32, u32) {
@@ -166,6 +169,7 @@ fn mensaje(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> isize {
             }
             enviar(unsafe { GetDlgItem(h, INICIO) }, BM_SETCHECK, d.e.inicio as usize, 0);
             enviar(unsafe { GetDlgItem(h, EDITAR) }, BM_SETCHECK, d.e.editar as usize, 0);
+            enviar(unsafe { GetDlgItem(h, NUEVA) }, BM_SETCHECK, d.e.nueva as usize, 0);
             colocar(h, d);
             tema::titulo(h, d.noche);
             let mut c = unsafe { GetWindow(h, GW_CHILD) };
@@ -186,7 +190,7 @@ fn mensaje(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> isize {
             let (id, aviso) = ((wp & 0xFFFF) as i32, (wp >> 16) as u32);
             let Some(d) = datos(h) else { return 0 };
             match (id, aviso) {
-                (INICIO_ETIQUETA | EDITAR_ETIQUETA, STN_CLICKED) => {
+                (INICIO_ETIQUETA | EDITAR_ETIQUETA | NUEVA_ETIQUETA, STN_CLICKED) => {
                     let c = unsafe { GetDlgItem(h, id - 1) };
                     enviar(c, BM_SETCHECK, !marcada(h, id - 1) as usize, 0);
                     unsafe { SetFocus(c) };
@@ -268,7 +272,7 @@ fn mensaje(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> isize {
 }
 
 /// El rectángulo del foco de una casilla, en el diálogo.
-fn alrededor(h: HWND, c: HWND) -> RECT {
+pub(crate) fn alrededor(h: HWND, c: HWND) -> RECT {
     let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe {
         GetWindowRect(c, &mut r);
@@ -278,7 +282,7 @@ fn alrededor(h: HWND, c: HWND) -> RECT {
     r
 }
 
-fn repintar_foco(h: HWND, id: i32) {
+pub(crate) fn repintar_foco(h: HWND, id: i32) {
     let r = alrededor(h, unsafe { GetDlgItem(h, id) });
     unsafe {
         let mut fuera = r;
@@ -390,7 +394,7 @@ fn colocar(h: HWND, d: &Datos) {
         }
         y += filas as i32 * fila;
         y += my;
-        for (id, texto) in [(INICIO, t.inicio_windows), (EDITAR, t.editar_menu)] {
+        for (id, texto) in [(INICIO, t.inicio_windows), (EDITAR, t.editar_menu), (NUEVA, t.nueva_menu)] {
             mover(id, m, y + (fila - caja.cy) / 2, caja.cx, caja.cy);
             let (w, _) = medir(texto, 0, DT_SINGLELINE);
             mover(id + 1, m + caja.cx + hueco, y + (fila - alto_letra) / 2, w, alto_letra);

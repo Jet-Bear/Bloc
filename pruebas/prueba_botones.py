@@ -26,7 +26,11 @@ BOTONES = {"negrita": NEGRITA, "cursiva": CURSIVA, "tachado": TACHADO, "código"
            "casillas": CASILLAS, "cita": CITA, "tabla": TABLA, "alinear": ALINEAR}  # noqa: F821
 TECLAS = {"intro": VK_RETURN, "retroceso": VK_BACK, "tab": VK_TAB, "supr": VK_DELETE, "izquierda": 0x25, "arriba": 0x26, "abajo": 0x28, "derecha": 0x27, "inicio": 0x24, "fin": 0x23,  # noqa: F821
           "repág": 0x21, "avpág": 0x22, "insert": 0x2D}
-MENU = {"deshacer": DESHACER, "rehacer": REHACER, "ajuste": AJUSTE}  # noqa: F821
+MENU = {"deshacer": DESHACER, "rehacer": REHACER, "ajuste": AJUSTE,  # noqa: F821
+        # N9 (1.5): Edición › Líneas y la sangría.
+        "subir": 1024, "bajar": 1025, "duplicar": 1026, "borrar línea": 1027, "ordenar": 1028, "ordenar al revés": 1029,
+        "sin repetidas": 1044, "mayúsculas": 1045, "minúsculas": 1046, "tipo frase": 1047, "más sangría": 1048,
+        "menos sangría": 1049}
 GUARDAR = 1003
 CONMUTAN = {"negrita", "cursiva", "tachado", "código", "H1", "H2", "H3", "viñetas", "numerada", "casillas", "cita"}
 
@@ -52,6 +56,28 @@ CASOS = [
     ("md", 0, "Hola mu‸ndo\n\nadiós", "mayúsarriba", "⟦Hola mu⟧ndo\n\nadiós"),
     ("md", 0, "| a | b‸ |\n| - | - |\n| 1 | 2 |", "arriba", "‸| a | b |\n| - | - |\n| 1 | 2 |"),
     ("md", 0, "| a | b |\n| - | - |\n| 1‸ | 2 |", "abajo", "| a | b |\n| - | - |\n| 1 | 2 |‸"),
+    # N9 (1.5): las líneas, con sus atajos y desde Edición › Líneas; cada una se deshace de una vez (lo mira `pares`).
+    ("txt", 0, "uno\ndo‸s\ntres", "alt-arriba", "do‸s\nuno\ntres"),
+    ("txt", 0, "uno\ndo‸s\ntres", "alt-abajo", "uno\ntres\ndo‸s"),
+    ("txt", 0, "‸uno\ndos", "alt-arriba", "‸uno\ndos"),
+    ("txt", 0, "uno\ndo‸s", "alt-abajo", "uno\ndo‸s"),
+    ("txt", 0, "a\n⟦b\nc⟧\nd", "alt-arriba", "⟦b\nc⟧\na\nd"),
+    ("txt", 0, "a\n⟦b\nc\n⟧d", "subir", "⟦b\nc\n⟧a\nd"),
+    ("txt", 0, "uno\ndo‸s", "alt-mayús-abajo", "uno\ndos\ndo‸s"),
+    ("txt", 0, "uno\ndo‸s\ntres", "ctrl-mayús-k", "uno\n‸tres"),
+    ("txt", 0, "uno\ndos\ntre‸s", "borrar línea", "uno\n‸dos"),
+    ("txt", 0, "⟦pera\nÑu\nárbol\nzeta\nnube⟧", "ordenar", "⟦árbol\nnube\nÑu\npera\nzeta⟧"),
+    ("txt", 0, "⟦item 10\nitem 9\nitem 1⟧", "ordenar", "⟦item 1\nitem 9\nitem 10⟧"),
+    ("txt", 0, "⟦b\na\nc⟧", "ordenar al revés", "⟦c\nb\na⟧"),
+    ("txt", 0, "c\na‸\nb", "ordenar", "⟦a\nb\nc⟧"),
+    ("txt", 0, "⟦a\nb\na\nc\nb⟧", "sin repetidas", "⟦a\nb\nc⟧"),
+    ("txt", 0, "hola ⟦señor⟧ x", "mayúsculas", "hola ⟦SEÑOR⟧ x"),
+    ("txt", 0, "Hola Mu‸ndo", "minúsculas", "⟦hola mundo⟧"),
+    ("txt", 0, "⟦HOLA MUNDO. ADIÓS AMIGO⟧", "tipo frase", "⟦Hola mundo. Adiós amigo⟧"),
+    ("txt", 0, "  a\n‸b", "más sangría", "  a\n  ‸b"),
+    ("txt", 0, "‸b", "más sangría", "\t‸b"),
+    ("txt", 0, "\t‸b", "menos sangría", "‸b"),
+    ("md", 0, "uno\n\ndo‸s", "alt-arriba", "uno\ndo‸s\n"),
     # M2 (1.4): el teclado al escribir. Moverse.
     ("txt", 0, "Hola mundo‸", "ctrl-izquierda", "Hola ‸mundo"),
     ("txt", 0, "‸Hola mundo", "ctrl-derecha", "Hola ‸mundo"),
@@ -429,6 +455,25 @@ class Bloc:
             enviar(self.v, WM_COMMAND, BOTONES[que])  # noqa: F821
         elif que in MENU:
             enviar(self.v, WM_COMMAND, MENU[que])  # noqa: F821
+        elif que.startswith("alt-"):
+            # Los atajos con Alt llegan como WM_SYSKEYDOWN, con el bit 29 (Alt pulsada).
+            yo, suyo = k32.GetCurrentThreadId(), u32.GetWindowThreadProcessId(self.e, ctypes.byref(w.DWORD()))  # noqa: F821
+            u32.AttachThreadInput(yo, suyo, True)  # noqa: F821
+            teclas = (ctypes.c_ubyte * 256)()
+            u32.GetKeyboardState(teclas)  # noqa: F821
+            for k in [0x12] + ([0x10] if "-mayús-" in que else []):
+                teclas[k] |= 0x80
+            u32.SetKeyboardState(teclas)  # noqa: F821
+            try:
+                vk = TECLAS[que.rsplit("-", 1)[1]]
+                u32.PostMessageW(self.e, 0x104, vk, u32.MapVirtualKeyW(vk, 0) << 16 | 1 << 29 | 1)  # noqa: F821
+                time.sleep(0.3)
+                enviar(self.e, 0)  # noqa: F821
+            finally:
+                for k in (0x10, 0x12):
+                    teclas[k] &= 0x7F
+                u32.SetKeyboardState(teclas)  # noqa: F821
+                u32.AttachThreadInput(yo, suyo, False)  # noqa: F821
         elif que.startswith("ctrl-"):
             # Un atajo lo traduce el bucle de mensajes de Bloc mirando las teclas pulsadas: se comparte el estado del
             # teclado con su hilo, se pulsan Ctrl (y Mayús) y la tecla va a su cola, como desde el teclado.

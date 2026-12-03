@@ -68,7 +68,11 @@ fn juntar_registro_bajo(ruta: &Path) {
     if std::fs::rename(&bajo, &tomado).is_err() && !tomado.exists() {
         return;
     }
-    let Ok(lo_suyo) = std::fs::read(&tomado) else { return };
+    // Cualquier proceso de integridad baja escribe en LocalLow: como mucho 1 MB.
+    let mut lo_suyo = Vec::new();
+    if std::fs::File::open(&tomado).and_then(|f| f.take(1 << 20).read_to_end(&mut lo_suyo)).is_err() {
+        return;
+    }
     if let Some(dir) = ruta.parent() {
         let _ = std::fs::create_dir_all(dir);
     }

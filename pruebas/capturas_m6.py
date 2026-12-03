@@ -81,6 +81,7 @@ ESCRITORIO = "BlocCapturasM6"
 os.environ["BLOC_SIN_INSTALAR"] = "1"
 os.environ["APPDATA"] = dir
 os.environ["BLOC_INI"] = INI = os.path.join(dir, "bloc.ini")
+os.environ["BLOC_SIN_RECORDAR"] = "1"   # N8: cada prueba espera su archivo como lo dejó
 os.makedirs(salida, exist_ok=True)
 
 

@@ -1,6 +1,9 @@
 // Preferencias en %APPDATA%\Bloc\bloc.ini. Si no se pueden leer o guardar, se sigue con las de siempre.
 use std::path::{Path, PathBuf};
 
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+
 /// Archivo › Recientes, como mucho.
 pub const MAX_RECIENTES: usize = 8;
 
@@ -18,6 +21,20 @@ pub struct Config {
     pub copia: bool,
     /// Ver › Ventanas nuevas del color contrario a la de delante (M10).
     pub contrario: bool,
+    /// Opciones › Tab con varias líneas seleccionadas las sangra (N9).
+    pub tab_sangra: bool,
+    /// Opciones › Abrir los enlaces con Ctrl+clic (N4).
+    pub enlaces: bool,
+    /// Lo elegido en el panel de buscar, que se recuerda (N7).
+    pub buscar_mayus: bool,
+    pub buscar_palabra: bool,
+    pub buscar_comodines: bool,
+    /// Opciones › Resaltar todas las que se encuentran (N7).
+    pub resaltar: bool,
+    /// Opciones › Volver al mismo sitio y reabrir lo que estaba abierto (N8).
+    pub recordar: bool,
+    /// Ver › Índice, la lista de títulos de los Markdown (N6).
+    pub indice: bool,
     /// 0 estrechos, 1 normales, 2 anchos, 3 muy anchos.
     pub margenes: u16,
     pub zoom: i32,
@@ -59,6 +76,14 @@ impl Config {
             nuevos_md: false,
             copia: true,
             contrario: true,
+            tab_sangra: true,
+            enlaces: true,
+            buscar_mayus: false,
+            buscar_palabra: false,
+            buscar_comodines: false,
+            resaltar: false,
+            recordar: true,
+            indice: false,
             margenes: 1,
             zoom: 100,
             marco: None,
@@ -81,6 +106,14 @@ impl Config {
                 "nuevos_md" => c.nuevos_md = n != 0,
                 "copia" => c.copia = n != 0,
                 "contrario" => c.contrario = n != 0,
+                "tab_sangra" => c.tab_sangra = n != 0,
+                "enlaces" => c.enlaces = n != 0,
+                "buscar_mayus" => c.buscar_mayus = n != 0,
+                "buscar_palabra" => c.buscar_palabra = n != 0,
+                "buscar_comodines" => c.buscar_comodines = n != 0,
+                "resaltar" => c.resaltar = n != 0,
+                "recordar" => c.recordar = n != 0,
+                "indice" => c.indice = n != 0,
                 "margenes" if (0..4).contains(&n) => c.margenes = n as u16,
                 "zoom" if (30..=500).contains(&n) => c.zoom = n,
                 "tamano" if (6..=72).contains(&n) => c.tamano = n,
@@ -109,7 +142,7 @@ impl Config {
         macro_rules! mios {
             ($($x:ident),*) => { $( if self.$x != antes.$x { c.$x = self.$x; } )* };
         }
-        mios!(ajuste, barra, max, noche, corrector, marcas, nuevos_md, copia, contrario, margenes, zoom, marco, tamano);
+        mios!(ajuste, barra, max, noche, corrector, marcas, nuevos_md, copia, contrario, tab_sangra, enlaces, buscar_mayus, buscar_palabra, buscar_comodines, resaltar, recordar, indice, margenes, zoom, marco, tamano);
         if self.letra != antes.letra {
             c.letra = self.letra.clone();
         }
@@ -135,8 +168,8 @@ impl Config {
         let (x, y, w, h) = self.marco.unwrap_or_default();
         let b = |v: bool| v as u8;
         format!(
-            "ajuste={}\r\nbarra={}\r\nmax={}\r\nzoom={}\r\nmarco={x},{y},{w},{h}\r\nnoche={}\r\ncorrector={}\r\nmarcas={}\r\nnuevos_md={}\r\ncopia={}\r\ncontrario={}\r\nmargenes={}\r\nletra={}\r\ntamano={}\r\n",
-            b(self.ajuste), b(self.barra), b(self.max), self.zoom, b(self.noche), b(self.corrector), b(self.marcas), b(self.nuevos_md), b(self.copia), b(self.contrario), self.margenes, self.letra, self.tamano
+            "ajuste={}\r\nbarra={}\r\nmax={}\r\nzoom={}\r\nmarco={x},{y},{w},{h}\r\nnoche={}\r\ncorrector={}\r\nmarcas={}\r\nnuevos_md={}\r\ncopia={}\r\ncontrario={}\r\ntab_sangra={}\r\nenlaces={}\r\nbuscar_mayus={}\r\nbuscar_palabra={}\r\nbuscar_comodines={}\r\nresaltar={}\r\nrecordar={}\r\nindice={}\r\nmargenes={}\r\nletra={}\r\ntamano={}\r\n",
+            b(self.ajuste), b(self.barra), b(self.max), self.zoom, b(self.noche), b(self.corrector), b(self.marcas), b(self.nuevos_md), b(self.copia), b(self.contrario), b(self.tab_sangra), b(self.enlaces), b(self.buscar_mayus), b(self.buscar_palabra), b(self.buscar_comodines), b(self.resaltar), b(self.recordar), b(self.indice), self.margenes, self.letra, self.tamano
         ) + &self.recientes.iter().map(|r| format!("reciente={r}\r\n")).collect::<String>()
     }
 }
@@ -161,6 +194,125 @@ fn es(a: &str, b: &Path) -> bool {
     b.to_str().is_some_and(|b| a.to_lowercase() == b.to_lowercase())
 }
 
+// --- N8 (1.5): el sitio de cada archivo y lo que estaba abierto. Junto a bloc.ini, solo en este PC: nunca va en un
+// informe de fallo. ---
+
+/// Los 50 últimos archivos, con dónde estaba el cursor y la primera línea a la vista.
+const MAX_SITIOS: usize = 50;
+
+fn junto_al_ini(nombre: &str) -> Option<PathBuf> {
+    ruta()?.parent().map(|d| d.join(nombre))
+}
+
+/// Mientras una ventana cambia estas listas o decide si es la primera: dos Bloc que arrancan juntos no se pisan. Espera
+/// a la otra hasta 2 s y, si no, se sigue sin él. El mismo hilo lo puede volver a tomar teniéndolo ya.
+pub struct Cerrojo(HANDLE);
+
+impl Drop for Cerrojo {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
+pub fn cerrojo_listas() -> Option<Cerrojo> {
+    let m = unsafe { CreateMutexW(std::ptr::null(), 0, crate::w::ws("Local\\Bloc.Listas").as_ptr()) };
+    if m.is_null() {
+        return None;
+    }
+    if matches!(unsafe { WaitForSingleObject(m, 2000) }, WAIT_OBJECT_0 | WAIT_ABANDONED) {
+        Some(Cerrojo(m))
+    } else {
+        unsafe { CloseHandle(m) };
+        None
+    }
+}
+
+fn leer_lineas(nombre: &str) -> Vec<String> {
+    junto_al_ini(nombre).and_then(|r| std::fs::read_to_string(r).ok()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+}
+
+/// Por un temporal y renombrar, uno por proceso: dos ventanas que escriben a la vez no se pisan a medias.
+fn escribir_lineas(nombre: &str, lineas: &[String]) {
+    let Some(r) = junto_al_ini(nombre) else { return };
+    if let Some(d) = r.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let nuevo = r.with_extension(format!("{}.nuevo", std::process::id()));
+    let texto: String = lineas.iter().map(|l| format!("{l}\r\n")).collect();
+    if std::fs::write(&nuevo, texto).is_ok() && std::fs::rename(&nuevo, &r).is_err() {
+        let _ = std::fs::remove_file(&nuevo);
+    }
+}
+
+/// El cursor y la primera línea a la vista de la última vez que se cerró `p`.
+pub fn sitio(p: &Path) -> Option<(usize, usize)> {
+    leer_lineas("sitios.txt").iter().find_map(|l| {
+        let mut x = l.splitn(3, '\t');
+        let (pos, linea, r) = (x.next()?.parse().ok()?, x.next()?.parse().ok()?, x.next()?);
+        es(r, p).then_some((pos, linea))
+    })
+}
+
+pub fn poner_sitio(p: &Path, pos: usize, linea: usize) {
+    let Some(s) = p.to_str() else { return };
+    let _c = cerrojo_listas();
+    if !recordar_en_disco() {
+        return;
+    }
+    let mut l = leer_lineas("sitios.txt");
+    l.retain(|x| x.splitn(3, '\t').nth(2).is_none_or(|r| !es(r, p)));
+    l.insert(0, format!("{pos}\t{linea}\t{s}"));
+    l.truncate(MAX_SITIOS);
+    escribir_lineas("sitios.txt", &l);
+}
+
+/// Lo que estaba abierto: cada ventana se apunta al abrir un archivo y se quita al cerrarse, salvo la última (y al
+/// apagar): eso es lo que vuelve la próxima vez.
+pub fn abiertas() -> Vec<PathBuf> {
+    leer_lineas("abiertas.txt").into_iter().map(PathBuf::from).collect()
+}
+
+pub fn cambiar_abierta(quitar: Option<&Path>, poner: Option<&Path>) {
+    let _c = cerrojo_listas();
+    if !recordar_en_disco() {
+        return;
+    }
+    let mut l = leer_lineas("abiertas.txt");
+    if let Some(p) = quitar
+        && let Some(k) = l.iter().position(|x| es(x, p))
+    {
+        l.remove(k);
+    }
+    if let Some(s) = poner.and_then(Path::to_str) {
+        l.push(s.to_string());
+    }
+    escribir_lineas("abiertas.txt", &l);
+}
+
+/// Sin el cerrojo, no: otra ventana puede estar leyéndola para reabrir lo que tenía.
+pub fn vaciar_abiertas() {
+    let Some(_c) = cerrojo_listas() else { return };
+    escribir_lineas("abiertas.txt", &[]);
+}
+
+/// Lo guardado y no lo de esta ventana: otra abierta desde antes de desmarcar «recordar» volvería a llenar las listas.
+fn recordar_en_disco() -> bool {
+    Config::cargar().recordar
+}
+
+/// Al desmarcar «recordar» y con Borrar recientes: fuera los sitios y lo que estaba abierto.
+pub fn olvidar_listas() {
+    let _c = cerrojo_listas();
+    for nombre in ["sitios.txt", "abiertas.txt"] {
+        if let Some(r) = junto_al_ini(nombre) {
+            let _ = std::fs::remove_file(r);
+        }
+    }
+}
+
 /// Abierto o guardado con otro nombre: arriba del todo.
 pub fn poner_reciente(p: &Path) {
     let Some(s) = p.to_str() else { return };
@@ -176,6 +328,7 @@ pub fn quitar_reciente(p: &Path) {
 
 pub fn borrar_recientes() {
     cambiar_recientes(Vec::clear);
+    olvidar_listas();
 }
 
 #[cfg(test)]

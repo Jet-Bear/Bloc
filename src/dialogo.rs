@@ -6,7 +6,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::tema;
@@ -122,21 +122,32 @@ struct Pregunta<'a> {
     texto: &'a str,
     botones: &'a [(i32, &'a str)],
     nota: Option<&'a str>,
+    pausa: bool,
 }
 
 /// Un aviso con sus botones, el primero el de por defecto, y debajo una nota en gris si hace falta. Devuelve el número
 /// del botón pulsado; Esc y la ✕ dan IDCANCEL, así que uno de los botones tiene que llevarlo.
 pub fn preguntar(texto: &str, botones: &[(i32, &str)], nota: Option<&str>) -> i32 {
+    pregunta(Pregunta { texto, botones, nota, pausa: false })
+}
+
+/// Como `preguntar`, con el primer botón apagado el primer segundo (como el Guardar de la guardia): un Intro que iba de
+/// camino no lo pulsa.
+pub fn preguntar_con_pausa(texto: &str, botones: &[(i32, &str)], nota: Option<&str>) -> i32 {
+    pregunta(Pregunta { texto, botones, nota, pausa: true })
+}
+
+fn pregunta(datos: Pregunta) -> i32 {
     let mut p = Plantilla::nueva("Bloc", 200, 60, 0);
-    p.control(ESTATICO, texto, TEXTO, SS_NOPREFIX, 0, 0, 0, 0);
-    if let Some(n) = nota {
+    p.control(ESTATICO, datos.texto, TEXTO, SS_NOPREFIX, 0, 0, 0, 0);
+    if let Some(n) = datos.nota {
         p.control(ESTATICO, n, NOTA, SS_NOPREFIX, 0, 0, 0, 0);
     }
-    for (i, (id, b)) in botones.iter().enumerate() {
-        p.control(BOTON, b, *id, WS_TABSTOP | if i == 0 { BS_DEFPUSHBUTTON } else { BS_PUSHBUTTON } as u32, 0, 0, 0, 0);
+    for (i, (id, b)) in datos.botones.iter().enumerate() {
+        let apagado = if i == 0 && datos.pausa { WS_DISABLED } else { 0 };
+        p.control(BOTON, b, *id, WS_TABSTOP | apagado | if i == 0 { BS_DEFPUSHBUTTON } else { BS_PUSHBUTTON } as u32, 0, 0, 0, 0);
     }
     let plantilla = p.hecha();
-    let datos = Pregunta { texto, botones, nota };
     unsafe {
         DialogBoxIndirectParamW(
             GetModuleHandleW(std::ptr::null()),
@@ -161,13 +172,32 @@ fn mensaje_pregunta(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> isize {
             // Sin la animación de Windows al abrirse: el aviso sale al momento.
             let si: i32 = 1;
             unsafe { DwmSetWindowAttribute(h, 3, &si as *const i32 as *const _, 4) }; // DWMWA_TRANSITIONS_FORCEDISABLED
-            unsafe { SetFocus(GetDlgItem(h, p.botones[0].0)) };
+            let primero = p.botones[0].0;
+            if p.pausa {
+                // El foco, en el texto: en otro botón, un Intro lo pulsaría a él. El reloj lleva el número del botón.
+                unsafe {
+                    SetFocus(GetDlgItem(h, TEXTO));
+                    SetTimer(h, primero as usize, 1000, None);
+                }
+            } else {
+                unsafe { SetFocus(GetDlgItem(h, primero)) };
+            }
             0
         }
+        WM_TIMER => unsafe {
+            KillTimer(h, wp);
+            let b = GetDlgItem(h, wp as i32);
+            EnableWindow(b, 1);
+            if GetFocus() == GetDlgItem(h, TEXTO) {
+                SetFocus(b);
+            }
+            0
+        },
         WM_COMMAND => {
             let id = (wp & 0xFFFF) as i32;
-            // Solo sus botones (los que llevan número de botón y no de los textos) y Esc.
-            if id == IDCANCEL || (id != TEXTO && id != NOTA && !unsafe { GetDlgItem(h, id) }.is_null()) {
+            let boton = unsafe { GetDlgItem(h, id) };
+            // Solo sus botones (los que llevan número de botón y no de los textos), y no mientras están apagados; y Esc.
+            if id == IDCANCEL || (id != TEXTO && id != NOTA && !boton.is_null() && unsafe { IsWindowEnabled(boton) } != 0) {
                 unsafe { EndDialog(h, id as isize) };
             }
             1

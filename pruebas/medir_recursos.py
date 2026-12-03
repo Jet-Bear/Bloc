@@ -70,7 +70,7 @@ def trabajo():
     nombre = "BlocRecursos"
     esc = u32.CreateDesktopW(nombre, None, None, 0, 0x10000000, None); u32.SetThreadDesktop(esc)
     with open(INI, "w") as f:
-        f.write("ajuste=1\nbarra=1\nmax=0\nzoom=100\nnoche=0\ncorrector=0\nmarcas=0\n")
+        f.write("ajuste=1\nbarra=1\nmax=0\nzoom=100\nnoche=0\ncorrector=0\nmarcas=0\n" + os.environ.get("BLOC_MEDIR_INI", "").replace(";", "\n"))
     ruta = os.path.join(dir, "recursos.md")
     with open(ruta, "w", encoding="utf-8") as f:
         f.write(MEDIANO)

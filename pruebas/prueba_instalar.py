@@ -30,6 +30,7 @@ esc = u32.CreateDesktopW(ESC, None, None, 0, 0x10000000, None)
 fallos = 0
 # Una configuración propia, para no tocar la del usuario aunque esté usando Bloc a la vez.
 os.environ["BLOC_INI"] = os.path.join(sys.argv[2], "bloc.ini")
+os.environ["BLOC_SIN_RECORDAR"] = "1"   # N8: cada prueba espera su archivo como lo dejó
 k32.OpenProcess.restype = w.HANDLE
 k32.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
 k32.CloseHandle.argtypes = [w.HANDLE]
@@ -38,7 +39,7 @@ k32.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
 TDM_CLICK_BUTTON, BOTON_SI, BOTON_ABRIR, IDOK, IDCANCEL, IDCLOSE = 0x466, 100, 102, 1, 2, 8
 # La página de elegir (eleccion.rs): las casillas de «Abrir con Bloc» y «Vista previa» de cada extensión, en el orden de
 # FILAS, y la de iniciar con Windows. Archivo › «Archivos y vista previa…» la abre desde Bloc.
-CASILLA, CASILLA_VISTA, CASILLA_INICIO, CASILLA_EDITAR, MENU_ELEGIR = 1000, 2000, 333, 335, 1008
+CASILLA, CASILLA_VISTA, CASILLA_INICIO, CASILLA_EDITAR, CASILLA_NUEVA, MENU_ELEGIR = 1000, 2000, 333, 335, 337, 1008
 EXTENSIONES = [".txt", ".md", ".markdown", ".log", ".ini", ".inf", ".csv", ".json", ".xml", ".ps1", ".psd1", ".psm1", ".scp", ".wtx"]
 # Detrás de las de siempre, las que abre el Bloc de notas de Windows: .prueba desde el principio y .nueva, que sale después.
 FILAS = EXTENSIONES + [".prueba", ".nueva"]
@@ -238,6 +239,7 @@ prog = os.path.join(caja, "Programas", "Bloc")
 destino = os.path.join(prog, "Bloc.exe")
 os.environ.update(BLOC_PROGRAMAS=prog, BLOC_REGISTRO=RAIZ, APPDATA=os.path.join(caja, "AppData"))
 lnk = os.path.join(caja, r"AppData\Microsoft\Windows\Start Menu\Programs\Bloc.lnk")
+lnk_nota = os.path.join(os.path.dirname(lnk), "Nueva nota con Bloc.lnk")   # N3: el de la nota rápida, con el atajo
 adv.RegDeleteTreeW(winreg.HKEY_CURRENT_USER, RAIZ)
 shutil.rmtree(caja, ignore_errors=True)
 os.makedirs(os.path.dirname(lnk))
@@ -344,6 +346,9 @@ ORDEN_NOTAS = r'"%SystemRoot%\system32\NOTEPAD.EXE" "%1"'
 poner(r"Software\Classes\.guion", "", "PruebaGuion")
 poner(r"Software\Classes\PruebaGuion\shell\edit\command", "", ORDEN_NOTAS)
 poner(r"Software\Classes\PruebaOtroTipo\shell\edit\command", "", "otro.exe /editar %1")
+# N3: el tipo que tenía .md antes de Bloc (vuelve al quitarlo) y una orden de otro programa en el fondo de las carpetas.
+poner(r"Software\Classes\.md", "", "PruebaMdTipo")
+poner(r"Software\Classes\Directory\Background\shell\PruebaGit\command", "", "git.exe")
 de_antes = registro()
 # Marcadas de entrada: lo que abre el Bloc de notas, Bloc o nada, y .markdown.
 DE_ENTRADA = [e for e in FILAS[:15] if e not in (".csv", ".xml", ".ps1")]
@@ -360,8 +365,14 @@ def elegido():
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
-def casillas(h, abrir, vista, inicio, editar=True):
+def guardia():
+    """V0: el valor de Run de la guardia y la tubería que publica ella al arrancar."""
+    return valor(RUN, "Bloc.Guardia"), valor(r"Software\Bloc", "Guardia")
+
+
+def casillas(h, abrir, vista, inicio, editar=True, nueva=True):
     u32.SendMessageW(u32.GetDlgItem(h, CASILLA_EDITAR), 0xF1, editar, 0)
+    u32.SendMessageW(u32.GetDlgItem(h, CASILLA_NUEVA), 0xF1, nueva, 0)
     for i, e in enumerate(FILAS):
         u32.SendMessageW(u32.GetDlgItem(h, CASILLA + i), 0xF1, e in abrir, 0)   # BM_SETCHECK
         u32.SendMessageW(u32.GetDlgItem(h, CASILLA_VISTA + i), 0xF1, e in vista, 0)
@@ -388,7 +399,8 @@ h = dialogo("Abrir Bloc", 15)
 ok(h is not None and "Elegir Bloc como predeterminado…" in botones(h), "después: «Bloc está instalado», con Elegir predeterminado y Abrir Bloc")
 if h:
     ok(marcadas(h, CASILLA) == DE_ENTRADA and marcadas(h, CASILLA_VISTA) == DE_ENTRADA and not u32.GetDlgItem(h, CASILLA + 15)
-       and u32.SendMessageW(u32.GetDlgItem(h, CASILLA_INICIO), 0xF0, 0, 0) == 1 and u32.SendMessageW(u32.GetDlgItem(h, CASILLA_EDITAR), 0xF0, 0, 0) == 1,
+       and u32.SendMessageW(u32.GetDlgItem(h, CASILLA_INICIO), 0xF0, 0, 0) == 1 and u32.SendMessageW(u32.GetDlgItem(h, CASILLA_EDITAR), 0xF0, 0, 0) == 1
+       and u32.SendMessageW(u32.GetDlgItem(h, CASILLA_NUEVA), 0xF0, 0, 0) == 1,
        "marcadas de entrada en las dos columnas: las del Bloc de notas (con .prueba), Bloc o nada y .markdown; no las de Excel ni PowerShell, ni sale .otra")
 ok(os.path.exists(destino) and igual(destino, v2), "instalado en su carpeta")
 r = registro()
@@ -403,6 +415,8 @@ if h:
 ok(acaba(pi) and esperar(lambda: ventanas_bloc()) is not None, "«Abrir Bloc» abre el instalado")
 r = registro()
 ok(elegido() == (" ".join(DE_ENTRADA), " ".join(DE_ENTRADA), '"%s"' % destino), "guarda lo elegido y pone el inicio con Windows")
+ok(esperar(lambda: guardia()[1]) and guardia()[0] == '"%s" /guardia' % destino and guardia()[1].startswith("\\\\.\\pipe\\Bloc.Guardia."),
+   "con vista previa y «Editar en la vista previa», la guardia va con Windows y está en marcha (%s)" % (guardia(),))
 ok(r.get((r"Software\Classes\.csv\OpenWithList\Bloc.exe", "(clave)")) is None and r.get((r"Software\Classes\.txt\OpenWithList\Bloc.exe", "(clave)")) == ""
    and r.get((r"Software\Bloc\Capabilities\FileAssociations", ".csv")) is None and r.get((r"Software\Bloc\Capabilities\FileAssociations", ".txt")) == "Bloc.Texto"
    and r.get((r"Software\Classes\.prueba\OpenWithList\Bloc.exe", "(clave)")) == "" and r.get((r"Software\Bloc\Capabilities\FileAssociations", ".prueba")) == "Bloc.Texto",
@@ -422,6 +436,41 @@ ok(valor(r"Software\Classes\SystemFileAssociations\text\shell\Bloc.Editar\comman
 ok(valor(r"Software\Classes\PruebaGuion\shell\edit\command", "") == ORDEN_BLOC and valor(r"Software\Bloc\Editar", r"Software\Classes\pruebaguion\shell\edit\command") == ORDEN_NOTAS
    and valor(r"Software\Classes\PruebaOtroTipo\shell\edit\command", "") == "otro.exe /editar %1",
    "el «Editar» que abría el Bloc de notas abre Bloc, y se apunta el de antes; el de otro programa, no")
+FONDOS = (r"Software\Classes\Directory\Background\shell\Bloc.Nota", r"Software\Classes\DesktopBackground\Shell\Bloc.Nota")
+ORDEN_NOTA = '"%s" /nota-en "%%V."' % destino
+
+
+def nueva_puesta():
+    """N3: «Nueva nota con Bloc» en el fondo de las carpetas y del escritorio, y «Documento Markdown» en Nuevo."""
+    return (all(valor(f + r"\command", "") == ORDEN_NOTA and valor(f, "MUIVerb") == "Nueva nota con Bloc" for f in FONDOS)
+            and valor(r"Software\Classes\.md", "") == "Bloc.Markdown" and valor(r"Software\Classes\.md\ShellNew", "NullFile") == ""
+            and valor(r"Software\Classes\.md\ShellNew", "ItemName") == "Documento Markdown"
+            and valor(r"Software\Classes\Bloc.Markdown", "") == "Documento Markdown")
+
+
+def nueva_quitada():
+    r = registro()
+    return (not [k for k in r if "Bloc.Nota" in k[0] or k[0].startswith(r"Software\Classes\.md\ShellNew")]
+            and r.get((r"Software\Classes\.md", "")) == "PruebaMdTipo"
+            and r.get((r"Software\Classes\Directory\Background\shell\PruebaGit\command", "")) == "git.exe")
+
+
+ok(nueva_puesta() and valor(r"Software\Bloc\Nuevo", r"Software\Classes\.md") == "PruebaMdTipo"
+   and valor(r"Software\Classes\Directory\Background\shell\PruebaGit\command", "") == "git.exe",
+   "«Nueva nota con Bloc» en el fondo de las carpetas y del escritorio y «Documento Markdown» en Nuevo; se apunta el tipo de .md de antes y la orden de otro programa sigue")
+
+
+def acceso(ruta):
+    """El atajo (HotKey, en el byte 0x40 de la cabecera del .lnk) y si lleva /nota."""
+    with open(ruta, "rb") as f:
+        d = f.read()
+    return int.from_bytes(d[0x40:0x42], "little"), "/nota".encode("utf-16-le") in d
+
+
+ok(acceso(lnk) == (0, False), "el acceso de Bloc del menú Inicio (el de la prueba) sigue sin atajo ni /nota (%s)" % (acceso(lnk),))
+ok(os.path.exists(lnk_nota) and acceso(lnk_nota) == (0x074E, True) and valor(r"Software\Bloc", "Atajo") == str(0x074E)
+   and os.path.normcase(valor(r"Software\Bloc", "AccesoNota") or "") == os.path.normcase(lnk_nota),
+   "al lado, «Nueva nota con Bloc» con el atajo Ctrl+Alt+Mayús+N y /nota (%s)" % (os.path.exists(lnk_nota) and acceso(lnk_nota),))
 ok(valor(r"Software\Classes\CLSID\%s\LocalServer32" % CLSID_TEXTO, "") == '"%s"' % destino
    and valor(r"Software\Microsoft\Windows\CurrentVersion\PreviewHandlers", CLSID_MD) == "Bloc (Markdown)", "las dos clases de la vista previa, con el instalado")
 lista = esperar(lambda: listas_puestas(inicio), 15)
@@ -514,7 +563,8 @@ if h:
 ok(acaba(pi) and os.path.exists(destino) and registro() != de_antes, "Cancelar no quita nada")
 ok(desinstalar(), "desinstalar borra la carpeta del programa")
 ok(registro() == de_antes, "y lo que puso en el registro, con la vista previa de PowerToys de vuelta %s" % sorted(set(registro().items()) ^ set(de_antes.items()))[:4])
-ok(not os.path.exists(lnk), "y el acceso del menú Inicio")
+ok(not os.path.exists(lnk) and not os.path.exists(lnk_nota), "y los dos accesos del menú Inicio")
+ok(nueva_quitada(), "y «Nueva nota con Bloc» y «Documento Markdown», con el tipo de .md de antes y la orden del otro programa")
 ok(not any(os.path.exists(p) for p in lista or []), "y la lista de la barra de tareas")
 ok(os.path.exists(config), "la configuración se queda")
 
@@ -526,7 +576,7 @@ if h:
     pulsar(h, IDCLOSE)
 acaba(pi)
 # La hora de la última búsqueda de versiones la pone la ventana que se abrió la primera vez.
-dif = {x for x in set(registro().items()) ^ set(instalado.items()) if x[0][1] != "Comprobado"}
+dif = {x for x in set(registro().items()) ^ set(instalado.items()) if x[0][1] not in ("Comprobado", "Guardia")}
 ok(not dif, "desinstalar y volver a instalar deja el registro igual %s" % sorted(dif)[:4])
 ok(esperar(lambda: listas_puestas(inicio), 15) is not None, "cerrado sin abrir Bloc, la lista de la barra de tareas se pone igual")
 
@@ -546,11 +596,14 @@ abierto = lanzar(destino)
 v, h = pagina_desde_bloc()
 ok(h is not None, "Archivo › «Archivos y vista previa…» abre la misma página")
 if h:
-    casillas(h, [], [], False, False)
+    casillas(h, [], [], False, False, False)
     pulsar(h, IDOK)
 time.sleep(0.5)
 r = registro()
 ok(elegido() == ("", "", None), "todo desmarcado: se guarda y se quita el inicio con Windows")
+ok(esperar(lambda: guardia() == (None, None)), "y sin ninguna vista previa, la guardia se cierra y sale de Run (%s)" % (guardia(),))
+ok(nueva_quitada() and valor(r"Software\Bloc", "Nueva") == "0",
+   "sin «Nueva nota con Bloc» ni «Documento Markdown»: .md vuelve a su tipo y la orden del otro programa sigue")
 ok(not [k for k in r if "Bloc.Editar" in k[0]] and valor(r"Software\Classes\PruebaGuion\shell\edit\command", "") == ORDEN_NOTAS,
    "sin «Editar con Bloc», y el «Editar» vuelve al Bloc de notas")
 ok(not [k for k in r if k[0].endswith(r"OpenWithList\Bloc.exe")] and not [k for k in r if IID_VISTA in k[0] and k[0] != r"Software\Classes\.markdown\shellex\%s" % IID_VISTA]
@@ -569,7 +622,26 @@ time.sleep(0.5)
 ok(elegido() == (".txt .md", ".md .csv", '"%s"' % destino) and vista_de(".md") == CLSID_MD and vista_de(r"Applications\Bloc.exe") is None
    and vista_de("Excel.CSV") == CLSID_TEXTO and vista_de(NOTAS) is None,
    "otra elección: solo lo marcado; .md bajo la extensión, porque su tipo lo usa también .json, sin marcar")
-elegida = {k: x for k, x in registro().items() if k[1] != "Comprobado"}
+ok(nueva_puesta(), "con la casilla otra vez, «Nueva nota con Bloc» y «Documento Markdown» vuelven")
+OPCIONES, CASILLA_EDITAR_VISTA = 1065, 105
+
+
+def editar_vista(si):
+    """Opciones › «Editar en la vista previa»."""
+    u32.PostMessageW(v, 0x111, OPCIONES, 0)
+    o = esperar(lambda: next((h for h in ventanas(lambda h: clase(h) == "#32770" and titulo(h) == "Bloc") if u32.GetDlgItem(h, CASILLA_EDITAR_VISTA)), None))
+    if o:
+        u32.SendMessageW(u32.GetDlgItem(o, CASILLA_EDITAR_VISTA), 0xF1, si, 0)   # BM_SETCHECK
+        u32.PostMessageW(o, 0x111, IDOK, 0)
+    return o is not None
+
+
+ok(esperar(lambda: guardia()[1]) is not None, "otra vez con vista previa, la guardia vuelve")
+ok(editar_vista(False) and esperar(lambda: guardia() == (None, None)) and valor(r"Software\Bloc", "EditarVista") == "0",
+   "Opciones sin «Editar en la vista previa»: la guardia se cierra y sale de Run (%s)" % (guardia(),))
+ok(editar_vista(True) and esperar(lambda: guardia()[1]) and guardia()[0] == '"%s" /guardia' % destino,
+   "y al marcarla otra vez, vuelve (%s)" % (guardia(),))
+elegida = {k: x for k, x in registro().items() if k[1] not in ("Comprobado", "Guardia")}
 cerrar_todas()
 acaba(abierto, 5)
 
@@ -579,7 +651,7 @@ pulsar(dialogo("Actualizar"), BOTON_SI)
 fin = acaba(pi)
 ok(fin and igual(destino, v3), "se actualiza a la 3 (acaba %s, igual %s)" % (fin, igual(destino, v3)))
 cerrar_todas()
-dif = {x for x in set(registro().items()) ^ set(elegida.items()) if x[0][1] not in ("Comprobado", "DisplayVersion", "EstimatedSize", "Origen")}
+dif = {x for x in set(registro().items()) ^ set(elegida.items()) if x[0][1] not in ("Comprobado", "DisplayVersion", "EstimatedSize", "Guardia", "Origen")}
 ok(not dif, "actualizar no cambia nada de lo elegido %s" % sorted(dif)[:4])
 
 # Una extensión que el Bloc de notas abre después: sale marcada en la página, y lo elegido antes no cambia.
@@ -696,6 +768,7 @@ rapido.sort(); lento.sort()
 ok(lento[1] < rapido[1] + 0.15, "con el origen sin responder abre igual de rápido (%.3f s y %.3f s)" % (lento[1], rapido[1]))
 
 ok(desinstalar() and registro() == de_antes, "al acabar, se desinstala")
+ok(guardia() == (None, None), "y la guardia, cerrada y fuera de Run")
 log = os.path.join(caja, "AppData", "Bloc", "errores.log")
 if os.path.exists(log):
     print(pathlib.Path(log).read_text(encoding="utf-8"))

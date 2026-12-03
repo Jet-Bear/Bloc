@@ -123,6 +123,7 @@ fn por_richedit(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         ventana::dibujar_rayas(h);
         ventana::dibujar_tablas(h);
         ventana::dibujar_imagenes(h);
+        crate::buscar::dibujar_resaltadas(h);
     }
     r
 }
@@ -312,8 +313,8 @@ fn sin_ocultar(h: HWND) {
 /// lleva ninguno, RichEdit se queda con el salto (como Word), y deshacer o un botón dejarían una línea de más: entonces
 /// entra también lo que sigue al salto; al final del texto basta con coger el salto final, que RichEdit no quita.
 pub fn sustituir(h: HWND, t: &[u16]) {
-    // EM_REPLACESEL no respeta el solo lectura: en la vista previa no se cambia nada.
-    if ventana::solo_ver() {
+    // EM_REPLACESEL no respeta el solo lectura: en la vista previa no se cambia nada mientras no se edite.
+    if ventana::solo_ver() && !ventana::editando() {
         return;
     }
     const CR: u16 = 13;
@@ -1135,6 +1136,11 @@ fn abrir_portapapeles(h: HWND) -> bool {
     false
 }
 
+/// Un texto al portapapeles, como lo copiaría Bloc (N5: la dirección de un enlace).
+pub fn copiar_texto(h: HWND, t: &[u16]) -> bool {
+    al_portapapeles(h, t)
+}
+
 fn al_portapapeles(h: HWND, t: &[u16]) -> bool {
     unsafe {
         if !abrir_portapapeles(h) {
@@ -1200,6 +1206,25 @@ pub fn copiar(h: HWND) -> bool {
 fn de_la_vista(tecla: u16) -> bool {
     matches!(tecla, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_SHIFT | VK_CONTROL)
         || pulsada(VK_CONTROL) && !pulsada(VK_MENU) && matches!(tecla, 0x41 | 0x43 | VK_INSERT)
+}
+
+/// Lo que en la vista previa sin editar es querer cambiar el texto, como el mensaje que lo hace: Ctrl+V es WM_PASTE.
+fn para_editar(m: u32, wp: WPARAM, lp: LPARAM) -> Option<(u32, WPARAM, LPARAM)> {
+    let (ctrl, mayus) = (pulsada(VK_CONTROL), pulsada(VK_SHIFT));
+    match m {
+        WM_CHAR if wp >= 0x20 && wp != 0x7F || matches!(wp, 8 | 13) => Some((m, wp, lp)),
+        WM_PASTE | WM_CUT => Some((m, 0, 0)),
+        WM_KEYDOWN if pulsada(VK_MENU) => None,
+        WM_KEYDOWN => match wp as u16 {
+            VK_BACK | VK_DELETE | VK_RETURN if !ctrl && !mayus => Some((m, wp, lp)),
+            0x56 if ctrl => Some((WM_PASTE, 0, 0)),
+            0x58 if ctrl => Some((WM_CUT, 0, 0)),
+            VK_INSERT if mayus && !ctrl => Some((WM_PASTE, 0, 0)),
+            VK_DELETE if mayus && !ctrl => Some((WM_CUT, 0, 0)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// El botón derecho en la vista previa: solo Copiar y Seleccionar todo.
@@ -1352,7 +1377,40 @@ fn mensaje(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if matches!(m, WM_MOUSEACTIVATE | WM_SETFOCUS | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE) {
         rastro_mensaje(h, m, lp);
     }
-    if ventana::solo_ver() {
+    // Editando en la vista previa, lo de Bloc, salvo lo que en Bloc hace el menú.
+    if ventana::solo_ver() && ventana::editando() {
+        match m {
+            WM_KEYDOWN if pulsada(VK_CONTROL) && !pulsada(VK_MENU) => match wp as u16 {
+                0x41 => {
+                    seleccionar(h, 0, largo(h));
+                    return 0;
+                }
+                0x43 => {
+                    copiar(h);
+                    return 0;
+                }
+                0x56 => {
+                    pegar(h, true);
+                    return 0;
+                }
+                0x58 => {
+                    cortar(h);
+                    return 0;
+                }
+                vk if ventana::vista_atajo(vk) => return 0,
+                _ => {}
+            },
+            WM_CONTEXTMENU => {
+                menu_de_la_vista(h, lp);
+                return 0;
+            }
+            _ => {}
+        }
+    } else if ventana::solo_ver() {
+        // El primer intento de cambiar el texto pide editar (vista.rs).
+        if para_editar(m, wp, lp).is_some_and(|(m, wp, lp)| crate::vista::editar(m, wp, lp)) {
+            return 0;
+        }
         match m {
             // Copiar, como en Bloc: el texto del archivo, sin los saltos que pone el ajuste de línea.
             WM_KEYDOWN if pulsada(VK_CONTROL) && matches!(wp as u16, 0x43 | VK_INSERT) => {
@@ -1437,12 +1495,16 @@ fn mensaje(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 ventana::dibujar_rayas(h);
                 ventana::dibujar_tablas(h);
                 ventana::dibujar_imagenes(h);
+                crate::buscar::dibujar_resaltadas(h);
             }
             return r;
         }
         // En la vista previa, el clic va entero al texto: la ventana del Explorador que la aloja podría tragárselo, y
         // una tabla no se abre (solo se ve).
         WM_MOUSEACTIVATE if ventana::solo_ver() => return MA_ACTIVATE as LRESULT,
+        // Ctrl+clic en un enlace lo abre (N4, opcional); con Ctrl, la mano encima.
+        WM_LBUTTONDOWN if pulsada(VK_CONTROL) && !pulsada(VK_SHIFT) && ventana::clic_en_enlace(h, (lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32) => return 0,
+        WM_SETCURSOR if pulsada(VK_CONTROL) && (lp & 0xFFFF) as u32 == HTCLIENT && ventana::mano_en_enlace(h) => return 1,
         WM_LBUTTONDOWN if !pulsada(VK_SHIFT) && !ventana::solo_ver() && ventana::clic_en_tabla(h, (lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32) => return 0,
         // El clic que activa la ventana puede llegar antes de que el foco haya vuelto al texto (lo devuelve la ventana
         // en su WM_SETFOCUS): sin foco, RichEdit no empieza a seleccionar al arrastrar. Se le da antes del botón.
@@ -1534,7 +1596,8 @@ fn mensaje(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     return 0;
                 }
                 let (s, e) = seleccion(h);
-                if mayus || s != e || ventana::en_lista() {
+                // Con algo seleccionado, sangrar es opcional (N9): si no, Tab lo cambia por un tabulador.
+                if if s != e { ventana::tab_sangra() } else { mayus || ventana::en_lista() } {
                     quitar_caracter(h);
                     ventana::accion(|| ventana::sangrar(!mayus));
                     return 0;

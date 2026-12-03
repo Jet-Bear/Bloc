@@ -10,26 +10,34 @@ mod editor;
 mod eleccion;
 mod fichero;
 mod fuentes;
+mod guardia;
 mod historial;
 mod html;
 mod idiomas;
 mod imagen;
 mod imprimir;
+mod indice;
 mod informe;
 mod instalar;
 mod md;
 mod menu;
 mod nota;
+mod opciones;
 mod previa;
 mod re;
 mod tabla;
 mod tema;
 mod textos;
 mod ventana;
+mod vista;
 mod w;
 
 fn main() {
     std::panic::set_hook(Box::new(|i| w::apuntar(&i.to_string())));
+    // N8: solo vale para esta ventana. Leído y quitado antes de que haya más hilos: ni la guardia ni las ventanas que se
+    // abran desde aquí se creen reabiertas.
+    let reabierta = std::env::var_os("BLOC_REABIERTA").is_some();
+    unsafe { std::env::remove_var("BLOC_REABIERTA") };
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == "/fuentes") {
         std::process::exit(fuentes::sacar(args.into_iter().nth(1)));
@@ -41,7 +49,14 @@ fn main() {
     match args.first().and_then(|a| a.to_str()) {
         // La vista previa del Explorador: COM lo abre así, y no es para enseñar ninguna ventana propia.
         Some("-Embedding") => return previa::servir(),
-        Some("/desinstalar") => return instalar::desinstalar(),
+        // V0 (1.5): una copia de prueba registrada con estos datos delante de -Embedding (pruebas\sonda_vista.py).
+        Some("/sonda-vista") => return previa::sondar(&args[1..]),
+        // V0 (1.5): la guardia que guarda lo editado en la vista previa, y cada una de sus sesiones (guardia.rs).
+        Some("/guardia") => return guardia::guardia(),
+        Some("/guardia-sesion") => return guardia::sesion(args.get(1), args.get(2)),
+        Some("/desinstalar") => return instalar::desinstalar(args.get(1).is_some_and(|a| a == "/silencioso")),
+        // winget (M9): instalar o poner al día sin ventanas ni preguntas.
+        Some("/silencioso") => std::process::exit(instalar::silencioso()),
         // Como administrador, con el aviso de Windows: para el «Editar con Bloc» del menú corto.
         Some("/certificado") => std::process::exit(instalar::fiar_certificado(true)),
         Some("/sin-certificado") => std::process::exit(instalar::fiar_certificado(false)),
@@ -60,5 +75,12 @@ fn main() {
     if instalado {
         args.remove(0);
     }
-    std::process::exit(ventana::ejecutar(args.into_iter().next(), instalado));
+    // N3: el atajo de la nota rápida (/nota) y «Nueva nota con Bloc» en el fondo de una carpeta (/nota-en <carpeta>).
+    let nota = match args.first().and_then(|a| a.to_str()) {
+        Some("/nota") => Some(None),
+        Some("/nota-en") => Some(args.get(1).map(std::path::PathBuf::from)),
+        _ => None,
+    };
+    let archivo = if nota.is_some() { None } else { args.into_iter().next() };
+    std::process::exit(ventana::ejecutar(archivo, instalado, nota, reabierta));
 }

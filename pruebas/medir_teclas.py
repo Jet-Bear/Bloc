@@ -42,7 +42,7 @@ def trabajo():
     for marcas in (0, 1):
         for nombre, doc in TAMANOS:
             with open(INI, "w") as f:  # noqa: F821
-                f.write("ajuste=1\nbarra=1\nmax=0\nzoom=100\nnoche=0\ncorrector=0\nmarcas=%d\n" % marcas)
+                f.write("ajuste=1\nbarra=1\nmax=0\nzoom=100\nnoche=0\ncorrector=0\nmarcas=%d\n" % marcas + os.environ.get("BLOC_MEDIR_INI", "").replace(";", "\n"))
             ruta = os.path.join(dir, "teclas.md")
             with open(ruta, "w", encoding="utf-8", newline="\n") as f:
                 f.write(doc)

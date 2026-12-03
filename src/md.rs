@@ -992,6 +992,28 @@ pub fn linea_de_titulo(s: &[u16]) -> Option<u8> {
     }
 }
 
+/// Ver › Índice (N6): los títulos fuera de los bloques de código, con dónde empieza su línea, su nivel y su texto sin las
+/// marcas. Los vacíos no salen.
+pub fn titulos(texto: &[u16]) -> Vec<(usize, u8, Vec<u16>)> {
+    let mut r = Vec::new();
+    let (mut abierto, mut pos) = (None, 0);
+    let mut lineas = texto.split(|&c| c == CR).peekable();
+    while let Some(l) = lineas.next() {
+        if abierto.is_none() {
+            let hallado = match titulo(l) {
+                Some((nivel, a, b)) => Some((nivel as u8, &l[a..b])),
+                None => lineas.peek().and_then(|s| linea_de_titulo(s)).filter(|_| titulo_en(texto, pos)).map(|n| (n, recortar(l))),
+            };
+            if let Some((nivel, t)) = hallado.filter(|x| !x.1.is_empty()) {
+                r.push((pos, nivel, t.to_vec()));
+            }
+        }
+        abierto = tras_linea(l, abierto);
+        pos += l.len() + 1;
+    }
+    r
+}
+
 /// M6: lo que se ve de las entidades, de `<br>` y de las notas al pie, fuera del código. `&amp;` es su `&`; las demás
 /// entidades y `<br>`, en color de acento; de una nota (`[^1]`, y su `[^1]:` al principio de la línea), su nombre en
 /// color de acento y sin corchetes. Devuelve los caracteres de los `&nbsp;`, marcas que con las marcas ocultas van en
@@ -1801,6 +1823,20 @@ mod pruebas {
         assert!(!titulo_en(&t, en("===")), "la línea de = no es título");
         assert!(solo_imagen(&u("  ![a](b.png) ")) && !solo_imagen(&u("Figura ![a](b.png)")) && !solo_imagen(&u("![a]")));
         assert!(!salto_blando(&u("Figura 1:"), &u("![](a.png)"), None) && !salto_blando(&u("![](a.png)"), &u("![](b.png)"), None));
+    }
+
+    #[test]
+    fn titulos_del_indice() {
+        let t = u("# Uno #\rtexto\r#no\r```\r# dentro\r~~~\r## fuera ```\r```\r   ###### Seis ##  \r####### siete\r    # sangrado\r\rDos\r===\rTres\r---\r#\r## ##\r## C# ##");
+        let vistos: Vec<(usize, u8, String)> = titulos(&t).into_iter().map(|(p, n, s)| (p, n, String::from_utf16_lossy(&s))).collect();
+        let en = |s: &str| t.windows(s.len()).position(|w| w == u(s).as_slice()).unwrap();
+        assert_eq!(
+            vistos,
+            [(0, 1, "Uno".into()), (en("   ######"), 6, "Seis".into()), (en("Dos"), 1, "Dos".into()), (en("Tres"), 2, "Tres".into()), (en("## C#"), 2, "C#".into())],
+            "sin las almohadillas de cierre, sin «#no», sin lo de dentro de la valla (un ~~~ no cierra un ```), sin más de 6, sin sangría de código ni vacíos"
+        );
+        assert!(titulos(&u("````\r# a\r```\r# b\r````\r# c")).iter().map(|x| x.2.clone()).eq([u("c")]), "una valla de tres no cierra una de cuatro");
+        assert!(titulos(&u("uno\rdos\r---")).is_empty(), "un párrafo de dos líneas no es título");
     }
 
     // Lo que queda del RTF como texto: así se comprueba que el formato nunca cambia lo escrito.

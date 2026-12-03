@@ -45,6 +45,7 @@ fallos = 0
 # Una configuración propia, para no tocar la del usuario aunque esté usando Bloc a la vez.
 os.environ["APPDATA"] = sys.argv[2]   # errores.log va a la carpeta de la prueba, nunca a la del usuario
 INI = os.environ["BLOC_INI"] = os.path.join(sys.argv[2], "bloc.ini")
+os.environ["BLOC_SIN_RECORDAR"] = "1"   # N8: cada prueba espera su archivo como lo dejó
 with open(INI, "w") as f:   # las pruebas cuentan con el ajuste de línea puesto
     f.write("ajuste=1\nbarra=1\nmax=0\nzoom=100\nnoche=0\n")
 
@@ -320,7 +321,8 @@ def poner(c, s):
 
 
 def accion(p, n):
-    """1 la fila de reemplazar, 2 anterior, 3 siguiente, 4 mayúsculas, 5 cerrar, 6 reemplazar, 7 reemplazar todo."""
+    """1 la fila de reemplazar, 2 anterior, 3 siguiente, 4 mayúsculas, 5 palabra completa, 6 comodines, 7 cerrar,
+    8 reemplazar, 9 reemplazar todo."""
     u32.SendMessageW(p, WM_COMMAND, n, 0)
 
 
@@ -383,18 +385,36 @@ accion(p, 4)
 ok(texto(p) == "1 de 3", "buscar: sin distinguirlas, tres («%s»)" % texto(p))
 poner(que, "nada")
 ok(texto(p) == "Sin resultados", "buscar: «Sin resultados» si no hay ninguna")
+# N7 (1.5): palabra completa y comodines.
+poner(que, "gat")
+ok(texto(p).endswith(" de 3"), "buscar: «gat» sale dentro de las tres palabras («%s»)" % texto(p))
+accion(p, 5)
+ok(texto(p) == "Sin resultados", "buscar: con «Palabra completa», no («%s»)" % texto(p))
+poner(que, "gato")
+ok(texto(p).endswith(" de 3"), "buscar: y «gato», que sí es palabra, tres («%s»)" % texto(p))
+accion(p, 5)
+accion(p, 6)
+poner(que, "l?nea")
+ok(texto(p).endswith(" de 2"), "buscar: con comodines, «l?nea» encuentra «línea» dos veces («%s»)" % texto(p))
+u32.SendMessageW(e, EM_SETSEL, 0, 0)
+poner(que, "g*o")
+ok(texto(p).endswith(" de 3") and seleccion(e) == (0, 4), "buscar: «*» es lo menos posible: «g*o», tres palabras («%s», %s)" % (texto(p), seleccion(e)))
+poner(que, "perro*tres")
+ok(texto(p) == "Sin resultados", "buscar: «*» no pasa de una línea a otra")
+accion(p, 6)
+poner(que, "nada")
 orden(v, "Edición", "Reemplazar")
 ok(esperar(lambda: alto_de(p) == 72, 2) is not None, "buscar: «Reemplazar» despliega la segunda fila")
 por = casilla(p, 12)
 poner(que, "gato")
 poner(por, "can")
-accion(p, 7)
+accion(p, 9)
 ok(texto(e) == original.replace("Gato gato GATO", "can can can"), "buscar: «Reemplazar todo» cambia las tres sin distinguir mayúsculas")
 orden(v, "Edición", "Deshacer")
 ok(texto(e) == original, "buscar: se deshace de una vez")
 u32.SendMessageW(e, EM_SETSEL, 0, 0)
 poner(que, "gato")   # selecciona la primera
-accion(p, 6)
+accion(p, 8)
 ok(texto(e) == original.replace("Gato", "can", 1) and seleccion(e) == (4, 8), "buscar: «Reemplazar» cambia esa y va a la siguiente (%s)" % (seleccion(e),))
 orden(v, "Edición", "Deshacer")
 accion(p, 1)
@@ -1395,6 +1415,314 @@ for _ in range(100):
     u32.GetPropW(h, "BlocNoche")
 ms = (time.perf_counter() - t) * 10
 ok(ms < 1, "color contrario: saber el color de la otra ventana cuesta %.3f ms" % ms)
+
+# --- N0 y N2 (1.5): Ver › Opciones (el color contrario pasa ahí) y Ver › Siempre encima. ---
+u32.GetWindowLongW.restype = ctypes.c_long
+with open(INI, "w", encoding="utf-8") as f:
+    f.write("noche=0\n")
+ruta = os.path.join(dir, "opciones.txt")
+with open(ruta, "w", encoding="utf-8") as f:
+    f.write("opciones")
+pi, v, e = abrir(ruta)
+
+
+def opciones():
+    orden(v, "Ver", "Opciones", esperar_fin=False)
+    d = dialogo(pi.dwProcessId)
+    casillas = [x for x in hijos(d) if "BUTTON" in clase(x).upper() and 100 <= u32.GetDlgCtrlID(x) < 200]
+    return d, casillas
+
+
+def marcada(c):
+    return u32.SendMessageW(c, 0xF0, 0, 0) == 1   # BM_GETCHECK
+
+
+def ini():
+    with open(INI, encoding="utf-8") as f:
+        return f.read()
+
+
+try:
+    menu_id(v, "Ver", "Ventanas nuevas del color contrario")
+    ok(False, "opciones: el color contrario ya no está suelto en Ver")
+except KeyError:
+    ok(True, "opciones: el color contrario ya no está suelto en Ver")
+d, casillas = opciones()
+ok(d and len(casillas) >= 1 and marcada(casillas[0]), "opciones: la primera casilla, la del color contrario, marcada de entrada")
+ok(d and any("modo claro" in texto(x) for x in hijos(d)), "opciones: cada casilla lleva debajo lo que hace")
+etiqueta = next(x for x in hijos(d) if u32.GetDlgCtrlID(x) == 200)
+u32.SendMessageW(d, WM_COMMAND, 200, etiqueta)   # STN_CLICKED es 0
+ok(not marcada(casillas[0]), "opciones: un clic en el nombre cambia la casilla")
+responder(d, "Cancelar")
+ok(esperar(lambda: not [h for h in ventanas(pi.dwProcessId) if clase(h) == "#32770"], 3), "opciones: Cancelar lo cierra")
+ok("contrario=0" not in ini(), "opciones: con Cancelar no se guarda nada")
+d, casillas = opciones()
+ok(marcada(casillas[0]), "opciones: al volver a abrirlo, como estaba")
+u32.SendMessageW(casillas[0], 0xF1, 0, 0)   # BM_SETCHECK: lo que hace el clic en la casilla
+responder(d, "Aceptar")
+ok(esperar(lambda: "contrario=0" in ini(), 3), "opciones: Aceptar lo guarda en bloc.ini al momento")
+
+# N3: la fila del atajo de la nota rápida. HKM_SETHOTKEY/GETHOTKEY: tecla abajo, Mayús 1, Ctrl 2 y Alt 4 arriba.
+import winreg
+CLAVE_BLOC = os.environ["BLOC_REGISTRO"] + r"\Software\Bloc"
+
+
+def atajo_guardado():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CLAVE_BLOC) as k:
+            return winreg.QueryValueEx(k, "Atajo")[0]
+    except OSError:
+        return None
+
+
+try:
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CLAVE_BLOC, 0, winreg.KEY_SET_VALUE) as k:
+        winreg.DeleteValue(k, "Atajo")
+except OSError:
+    pass
+d, _ = opciones()
+control = next((x for x in hijos(d) if clase(x) == "msctls_hotkey32"), None)
+ok(control and u32.SendMessageW(control, 0x402, 0, 0) == 0x74E, "atajo: Opciones enseña Ctrl+Alt+Mayús+N de entrada")
+u32.SendMessageW(control, 0x401, 0x645, 0)   # Ctrl+Alt+E: es AltGr+E (el €) en el teclado español
+responder(d, "Aceptar")
+time.sleep(0.5)
+ok(u32.IsWindow(d) and u32.SendMessageW(control, 0x402, 0, 0) == 0x74E and atajo_guardado() is None,
+   "atajo: Ctrl+Alt sin Mayús no se acepta, vuelve el de antes y Opciones sigue abierto")
+u32.SendMessageW(control, 0x401, 0x278, 0)   # Ctrl+F9: un solo modificador
+responder(d, "Aceptar")
+time.sleep(0.5)
+ok(u32.IsWindow(d) and u32.SendMessageW(control, 0x402, 0, 0) == 0x74E and atajo_guardado() is None,
+   "atajo: con un solo modificador (Ctrl+F9) no se acepta")
+u32.SendMessageW(control, 0x401, 0x378, 0)   # Ctrl+Mayús+F9
+responder(d, "Aceptar")
+ok(esperar(lambda: atajo_guardado() == str(0x378), 3), "atajo: uno que vale se guarda al aceptar (%s)" % atajo_guardado())
+d, _ = opciones()
+control = next((x for x in hijos(d) if clase(x) == "msctls_hotkey32"), None)
+ok(control and u32.SendMessageW(control, 0x402, 0, 0) == 0x378, "atajo: y al volver a Opciones sale el nuevo")
+responder(d, "Cancelar")
+esperar(lambda: not [h for h in ventanas(pi.dwProcessId) if clase(h) == "#32770"], 3)
+orden(v, "Ver", "Siempre encima")
+ok(u32.GetWindowLongW(v, -20) & 0x8, "siempre encima: la ventana va encima de las demás")
+orden(v, "Ver", "Siempre encima")
+ok(not u32.GetWindowLongW(v, -20) & 0x8, "siempre encima: otra vez, vuelve a ser normal")
+ok("encima" not in ini(), "siempre encima: no se guarda (una ventana nueva empieza normal)")
+cerrar_sin_guardar(pi, v)
+
+# --- N5 (1.5): el botón derecho sobre un enlace. Nada se abre de verdad: solo las órdenes que cambian el texto. ---
+ruta = os.path.join(dir, "enlaces.md")
+with open(ruta, "w", encoding="utf-8") as f:
+    f.write("Ver [la web](https://ejemplo.es) y [otra](javascript:alert(1)).\n\nVisita https://ejemplo.es.\n")
+pi, v, e = abrir(ruta)
+
+
+def menu_enlace(pos, orden=None):
+    """El menú del botón derecho con el cursor en `pos` (como con la tecla de menú): sus rótulos, y la orden después."""
+    u32.SendMessageW(e, 0xB1, pos, pos)   # EM_SETSEL
+    u32.PostMessageW(e, 0x7B, e, -1)   # WM_CONTEXTMENU desde el teclado
+    m = esperar(lambda: next((h for h in ventanas(pi.dwProcessId) if clase(h) == "#32768"), None), 3)
+    rotulos = []
+    if m:
+        hm = u32.SendMessageW(m, 0x1E1, 0, 0)   # MN_GETHMENU
+        for i in range(u32.GetMenuItemCount(hm)):
+            b = ctypes.create_unicode_buffer(256)
+            u32.GetMenuStringW(hm, i, b, 256, 0x400)
+            rotulos.append(b.value.replace("&", "").split("\t")[0])
+        u32.PostMessageW(m, 0x100, 0x1B, 0)   # Esc
+        esperar(lambda: not [h for h in ventanas(pi.dwProcessId) if clase(h) == "#32768"], 3)
+    if orden:
+        u32.SendMessageW(v, WM_COMMAND, orden, 0)
+    return rotulos
+
+
+def texto_md():
+    return texto(e).replace("\r\n", "\n").replace("\r", "\n")
+
+
+r = menu_enlace(6)
+ok("Abrir el enlace" in r and "Quitar el enlace" in r and "Separar el texto y la dirección" in r, "enlaces: el botón derecho sobre un enlace de Markdown trae sus órdenes (%s)" % r[:5])
+ok("Abrir el enlace" not in menu_enlace(1), "enlaces: fuera de un enlace, el menú de siempre")
+r = menu_enlace(texto_md().index("https://ejemplo.es."))
+ok("Abrir el enlace" in r and "Quitar el enlace" not in r, "enlaces: una dirección suelta se abre o se copia, no se quita")
+menu_enlace(6, 1112)
+ok(texto_md().startswith("Ver la web y [otra]"), "enlaces: Quitar el enlace deja su texto")
+orden(v, "Edición", "Deshacer")
+ok(texto_md().startswith("Ver [la web](https://ejemplo.es) y"), "enlaces: un Ctrl+Z lo deshace")
+menu_enlace(6, 1113)
+ok(texto_md().startswith("Ver la web (https://ejemplo.es) y"), "enlaces: Separar deja «texto (dirección)»")
+cerrar_sin_guardar(pi, v)
+
+# N4: un enlace a un archivo de texto se abre en Bloc, en otra ventana.
+with open(os.path.join(dir, "destino-enlace.txt"), "w", encoding="utf-8") as f:
+    f.write("destino")
+ruta = os.path.join(dir, "enlace-texto.md")
+with open(ruta, "w", encoding="utf-8") as f:
+    f.write("[ver](destino-enlace.txt)\n")
+pi, v, e = abrir(ruta)
+menu_enlace(1, 1110)   # Abrir el enlace
+
+
+def con_titulo(t):
+    res = []
+    def cb(h, _):
+        if u32.IsWindowVisible(h) and clase(h) == "BlocVentana" and texto(h).endswith(t):
+            res.append(h)
+        return True
+    u32.EnumDesktopWindows(escritorio, ENUM(cb), 0)
+    return res
+
+
+abierta = esperar(lambda: con_titulo("destino-enlace.txt - Bloc"), 8)
+ok(abierta, "enlaces: uno a un .txt se abre en Bloc")
+for h in abierta or []:
+    u32.PostMessageW(h, WM_CLOSE, 0, 0)
+esperar(lambda: not con_titulo("destino-enlace.txt - Bloc"), 5)
+cerrar_sin_guardar(pi, v)
+
+# --- N8 (1.5): volver al mismo sitio de cada archivo y reabrir lo que estaba abierto. ---
+del os.environ["BLOC_SIN_RECORDAR"]
+with open(INI, "w", encoding="utf-8") as f:
+    f.write("noche=0\n")
+for n in ("sitios.txt", "abiertas.txt"):
+    if os.path.exists(os.path.join(dir, n)):
+        os.remove(os.path.join(dir, n))
+ruta = os.path.join(dir, "sitio.txt")
+with open(ruta, "w", encoding="utf-8", newline="") as f:
+    f.write("".join("línea %d\r\n" % i for i in range(300)))
+pi, v, e = abrir(ruta)
+u32.SendMessageW(e, 0xB1, 2000, 2000)   # EM_SETSEL
+u32.SendMessageW(e, 0xB7, 0, 0)   # EM_SCROLLCARET
+cerrar_sin_guardar(pi, v)
+pi, v, e = abrir(ruta)
+ok(seleccion(e) == (2000, 2000), "sitio: al volver a abrirlo, el cursor está donde se dejó (%s)" % (seleccion(e),))
+ok(u32.SendMessageW(e, 0xCE, 0, 0) > 0, "sitio: y se ve lo que se veía, no el principio")   # EM_GETFIRSTVISIBLELINE
+cerrar_sin_guardar(pi, v)
+pi, v, e = sin_archivo()
+ok(v and "sitio.txt" in texto(v), "reabrir: Bloc sin archivo abre lo que estaba abierto al cerrar la última ventana (%s)" % (texto(v) if v else None))
+cerrar_sin_guardar(pi, v)
+otra = os.path.join(dir, "otra.txt")
+with open(otra, "w", encoding="utf-8") as f:
+    f.write("otra")
+p1, v1, _ = abrir(ruta)
+p2, v2, _ = abrir(otra)
+cerrar_sin_guardar(p1, v1)
+cerrar_sin_guardar(p2, v2)
+pi, v, e = sin_archivo()
+time.sleep(1)
+ok(v and "otra.txt" in texto(v), "reabrir: vuelve solo lo que seguía abierto al cerrar la última (%s)" % (texto(v) if v else None))
+cerrar_sin_guardar(pi, v)
+ABIERTAS, SITIOS = os.path.join(dir, "abiertas.txt"), os.path.join(dir, "sitios.txt")
+
+
+def lineas(r):
+    if not os.path.exists(r):
+        return []
+    with open(r, encoding="utf-8") as f:
+        return [x for x in f.read().splitlines() if x]
+
+
+def bloc_con(nombre):
+    """Las ventanas de Bloc, de cualquier proceso, con ese archivo (sin mirar mayúsculas)."""
+    res = []
+    def cb(h, _):
+        if u32.IsWindowVisible(h) and clase(h) == "BlocVentana" and texto(h).lower().endswith((nombre + " - Bloc").lower()):
+            res.append(h)
+        return True
+    u32.EnumDesktopWindows(escritorio, ENUM(cb), 0)
+    return res
+
+
+nueva = os.path.join(dir, "sitio-nuevo.txt")
+pi, v, e = abrir(ruta)
+orden(v, "Archivo", "Guardar como", esperar_fin=False)
+d = dialogo(pi.dwProcessId, "Guardar como")
+if d:
+    nombre_archivo = next(x for x in hijos(d) if clase(x) == "Edit" and clase(u32.GetParent(x)) == "ComboBox")
+    b = ctypes.create_unicode_buffer(os.path.normpath(nueva))
+    u32.SendMessageW(nombre_archivo, WM_SETTEXT, 0, ctypes.addressof(b))
+    u32.PostMessageW(next(x for x in hijos(d) if clase(x) == "Button" and u32.GetDlgCtrlID(x) == IDOK), 0xF5, 0, 0)   # BM_CLICK en Guardar
+ok(esperar(lambda: any(igual(x, nueva) for x in lineas(ABIERTAS)) and not any(igual(x, ruta) for x in lineas(ABIERTAS)), 5),
+   "reabrir: tras «Guardar como», en lo abierto está el nuevo y no el viejo (%s)" % lineas(ABIERTAS))
+antes = os.path.exists(SITIOS) and os.path.exists(ABIERTAS)
+u32.SendMessageW(v, WM_COMMAND, 1098, 0)   # Archivo › Recientes › Borrar la lista
+ok(antes and not os.path.exists(SITIOS) and not os.path.exists(ABIERTAS), "reabrir: «Borrar la lista» de Recientes borra también los sitios y lo abierto")
+cerrar_sin_guardar(pi, v)
+os.remove(nueva)
+# Sin el cerrojo de las listas en 2 s (otra ventana lo tiene), la primera ventana no vacía lo que estaba abierto.
+with open(ABIERTAS, "w", encoding="utf-8") as f:
+    f.write(otra + "\n")
+k32.CreateMutexW.restype = w.HANDLE
+cerrojo = k32.CreateMutexW(None, True, "Local\\Bloc.Listas")
+pi, v, e = abrir(ruta)
+ok(any(igual(x, otra) for x in lineas(ABIERTAS)), "reabrir: sin el cerrojo de las listas, la primera ventana no vacía lo abierto (%s)" % lineas(ABIERTAS))
+k32.ReleaseMutex(w.HANDLE(cerrojo))
+k32.CloseHandle(w.HANDLE(cerrojo))
+cerrar_sin_guardar(pi, v)
+with open(ABIERTAS, "w", encoding="utf-8") as f:
+    f.write("\n".join([ruta, ruta.upper(), os.path.join(dir, "no-esta.txt"), otra, otra]) + "\n")
+pi, v, e = sin_archivo()
+time.sleep(2)
+otras = bloc_con("otra.txt")
+ok(v and "sitio.txt" in texto(v) and len(bloc_con("sitio.txt")) == 1 and len(otras) == 1,
+   "reabrir: cada archivo una vez (ni repetido ni en mayúsculas) y sin lo que ya no está (%d y %d)" % (len(bloc_con("sitio.txt")), len(otras)))
+ok(len(lineas(ABIERTAS)) == 2, "reabrir: lo abierto vuelve a tener una línea por ventana (%s)" % lineas(ABIERTAS))
+for h in otras:
+    u32.PostMessageW(h, WM_CLOSE, 0, 0)
+esperar(lambda: not bloc_con("otra.txt"), 5)
+d, casillas = opciones()
+antes = os.path.exists(SITIOS) or os.path.exists(ABIERTAS)
+u32.SendMessageW(casillas[4], 0xF1, 0, 0)   # BM_SETCHECK: «Volver al mismo sitio…» quitada
+responder(d, "Aceptar")
+ok(antes and esperar(lambda: not os.path.exists(SITIOS) and not os.path.exists(ABIERTAS), 3),
+   "reabrir: quitar la opción en Opciones borra los sitios y lo abierto")
+cerrar_sin_guardar(pi, v)
+with open(INI, "w", encoding="utf-8") as f:
+    f.write("noche=0\nrecordar=0\n")
+pi, v, e = abrir(ruta)
+ok(seleccion(e) == (0, 0), "sitio: con la opción quitada, desde el principio")
+cerrar_sin_guardar(pi, v)
+os.environ["BLOC_SIN_RECORDAR"] = "1"
+with open(INI, "w", encoding="utf-8") as f:
+    f.write("noche=0\n")
+with open(INI, "w", encoding="utf-8") as f:
+    f.write("noche=0\n")
+
+# --- N6 (1.5): Ver › Índice, los títulos de un .md en una lista a la izquierda del texto. ---
+ruta = os.path.join(dir, "indice.md")
+with open(ruta, "w", encoding="utf-8", newline="") as f:
+    f.write("# Uno\n\ntexto\n\n```\n# dentro\n```\n\n## Dos ##\n\nmás\n\n### Tres\n\n" + "relleno\n\n" * 200)
+LB_SETCURSEL, LB_GETCOUNT = 0x186, 0x18B
+
+
+def lista_de(v):
+    return next((x for x in hijos(v) if clase(x).upper() == "LISTBOX"), None)
+
+
+pi, v, e = abrir(ruta)
+u32.MoveWindow(v, 0, 0, 1000, 700, True)   # con una ventana estrecha se esconde
+ok(lista_de(v) is None, "índice: cerrado, no hay lista")
+orden(v, "Ver", "Índice")
+l = lista_de(v)
+ok(l and u32.IsWindowVisible(l) and u32.SendMessageW(l, LB_GETCOUNT, 0, 0) == 3, "índice: Ver › Índice enseña los 3 títulos (el de la valla no)")
+ok(l and foco(pi) == l, "índice: al abrirlo, el teclado va a la lista")
+if l:
+    u32.SendMessageW(l, LB_SETCURSEL, 2, 0)
+    u32.SendMessageW(l, WM_KEYDOWN, 0x0D, 0)   # Intro
+t = texto(e)
+pos = cr(t, t.index("### Tres"))
+ok(seleccion(e) == (pos, pos), "índice: Intro en el 3.º lleva el cursor a su línea (%s, %d)" % (seleccion(e), pos))
+ok(u32.SendMessageW(e, 0xCE, 0, 0) == u32.SendMessageW(e, 0xC9, pos, 0), "índice: y la deja arriba del todo")   # EM_GETFIRSTVISIBLELINE, EM_LINEFROMCHAR
+ok(foco(pi) == e, "índice: el foco vuelve al texto")
+cerrar_sin_guardar(pi, v)
+ok("indice=1" in ini(), "índice: se recuerda en bloc.ini")
+pi, v, e = abrir(ruta)
+u32.MoveWindow(v, 0, 0, 1000, 700, True)
+ok(lista_de(v) is not None, "índice: al volver a abrir un .md, sigue puesto")
+orden(v, "Ver", "Índice")
+ok(lista_de(v) is None, "índice: Ver › Índice otra vez lo quita")
+cerrar_sin_guardar(pi, v)
+ok("indice=0" in ini(), "índice: y así se guarda")
+with open(INI, "w", encoding="utf-8") as f:
+    f.write("noche=0\n")
 
 if len(sys.argv) > 3:   # una carpeta del NAS para probar el guardado en red
     ruta = os.path.join(sys.argv[3], "nas-prueba.md")

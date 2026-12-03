@@ -50,6 +50,7 @@ os.environ["BLOC_SIN_INSTALAR"] = "1"
 os.environ["BLOC_REGISTRO"] = REGISTRO
 os.environ["APPDATA"] = caja
 os.environ["BLOC_INI"] = os.path.join(caja, "bloc.ini")
+os.environ["BLOC_SIN_RECORDAR"] = "1"   # N8: cada prueba espera su archivo como lo dejó
 os.environ.pop("BLOC_REPOSITORIO", None)
 URL = os.environ["BLOC_INFORME_URL"] = os.path.join(caja, "direccion.txt")
 fallos = 0

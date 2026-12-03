@@ -42,6 +42,7 @@ exe, dir = sys.argv[1], sys.argv[2]
 os.environ["BLOC_SIN_INSTALAR"] = "1"
 os.environ["APPDATA"] = dir   # errores.log va a la carpeta de la prueba, nunca a la del usuario
 INI = os.environ["BLOC_INI"] = os.path.join(dir, "bloc-pegar.ini")
+os.environ["BLOC_SIN_RECORDAR"] = "1"   # N8: cada prueba espera su archivo como lo dejó
 with open(INI, "w") as f:
     f.write("ajuste=1\nbarra=1\nmax=0\nzoom=100\nnoche=0\n")
 fallos = 0

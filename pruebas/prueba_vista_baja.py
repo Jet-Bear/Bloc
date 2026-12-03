@@ -159,7 +159,8 @@ def padre(exe, dir):
     if os.path.exists(bajo):
         with open(bajo, encoding="utf-8", errors="replace") as f:
             texto = f.read()
-    ok("Vista previa (prueba para editar en ella)" in texto, "y lo que apunta (la sonda) va a LocalLow\\Bloc\\errores.log")
+    # La sonda de L5 se quitó en la 1.5: sin errores, la vista no apunta nada.
+    ok(texto == "", "sin errores no apunta nada en LocalLow\\Bloc\\errores.log (%r)" % texto[:80])
     ok(not os.path.exists(os.path.join(caja, "AppData", "Bloc", "errores.log")), "a %APPDATA% no llega nada (no podría)")
     u32.CloseDesktop(esc)
     shutil.rmtree(caja, ignore_errors=True)

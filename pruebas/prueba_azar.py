@@ -38,7 +38,7 @@ NEGRITA, CURSIVA, TACHADO, CODIGO, ENLACE, TITULO1, TITULO2, TITULO3 = range(103
 LISTA, NUMERADA, CASILLAS, CITA, TABLA, ALINEAR = range(1038, 1044)
 AJUSTE, NOCHE, ACERCAR, ALEJAR, MARCAS = 1050, 1052, 1055, 1056, 1058
 ENVOLVER = {NEGRITA: ("**", "**"), CURSIVA: ("*", "*"), TACHADO: ("~~", "~~"), CODIGO: ("`", "`")}
-LENTO_MS = 400
+LENTO_MS = int(os.environ.get("BLOC_LENTO_MS", 400))   # con el PC cargado por otras pruebas, más alto
 TITULO_LINEA = re.compile(r" {0,3}#{1,6}([ \t]|$)")
 LISTA_LINEA = re.compile(r"\s*([-*+]|\d{1,9}[.)])( |$)")
 NUMERO_LINEA = re.compile(r"\s*(\d{1,9})[.)]( |$)")
@@ -143,6 +143,7 @@ os.environ["BLOC_SIN_INSTALAR"] = "1"
 os.environ["APPDATA"] = dir   # errores.log va a la carpeta de la prueba, nunca a la del usuario
 LOG = os.path.join(dir, "Bloc", "errores.log")
 INI = os.environ["BLOC_INI"] = os.path.join(dir, "bloc-azar.ini")
+os.environ["BLOC_SIN_RECORDAR"] = "1"   # N8: cada prueba espera su archivo como lo dejó
 with open(INI, "w") as f:
     f.write("ajuste=1\nbarra=1\nmax=0\nzoom=100\nnoche=0\ncorrector=0\nmarcas=0\n")
 fallos = []
@@ -156,6 +157,21 @@ def enviar(h, m, wp=0, lp=0, segundos=5):
     if not u32.SendMessageTimeoutW(h, m, wp, lp, 0x2, int(segundos * 1000), ctypes.byref(r)):   # SMTO_ABORTIFHUNG
         raise Colgado("sin respuesta a %#x %d" % (m, wp))
     return r.value
+
+
+def recupera(h, pid, hasta=60):
+    """Tras un Colgado: lentitud por carga si vuelve a responder, bloqueo si pasa de `hasta` segundos sin hacerlo. En el
+    bloqueo, el estado de cada hilo de Bloc (quién espera y por qué)."""
+    t0 = time.perf_counter()
+    r = ctypes.c_size_t()
+    while time.perf_counter() - t0 < hasta:
+        if u32.SendMessageTimeoutW(h, 0, 0, 0, 0, 1000, ctypes.byref(r)):   # WM_NULL, SMTO_NORMAL
+            return "vuelve a responder a los %.1f s" % (time.perf_counter() - t0)
+    import subprocess
+    hilos = subprocess.run(["powershell", "-NoProfile", "-Command",
+                            "(Get-Process -Id %d).Threads | %% { '{0} {1} {2} cpu={3:n1}' -f $_.Id, $_.ThreadState, $_.WaitReason, "
+                            "$_.TotalProcessorTime.TotalSeconds }" % pid], capture_output=True, text=True).stdout.split()
+    return "COLGADA: %d s sin responder; hilos: %s" % (hasta, " ".join(hilos))
 
 
 def texto(h):
@@ -683,8 +699,9 @@ class Prueba:
                 avisos = [h for h in ventanas(self.escritorio, self.pi.dwProcessId) if clase(h) == "#32770"]
                 que = "; ".join(t for h in avisos for t in textos_hijos(h)) or "sin avisos"
                 self.hechas.append("%d %s" % (n, getattr(self, "ultima", "?")))
-                self.fallo("I6 Bloc no responde (%s), %s: %s; últimos mensajes: %s" % (c, "sigue abierto" if vivo else "se ha cerrado", que,
-                                                                                     ", ".join(ULTIMOS)))
+                luego = recupera(self.v, self.pi.dwProcessId) if vivo else "se ha cerrado"
+                self.fallo("I6 Bloc no responde (%s), %s: %s; %s; últimos mensajes: %s" % (c, "sigue abierto" if vivo else "se ha cerrado", que,
+                                                                                         luego, ", ".join(ULTIMOS)))
                 return
             if len(fallos) >= 15:
                 print("Demasiados fallos: se para.")

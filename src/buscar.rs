@@ -34,12 +34,15 @@ enum Accion {
     Anterior,
     Siguiente,
     Mayus,
+    Palabra,
+    Comodines,
     Cerrar,
     Uno,
     Todos,
 }
 
-const ACCIONES: [Accion; 7] = [Accion::Desplegar, Accion::Anterior, Accion::Siguiente, Accion::Mayus, Accion::Cerrar, Accion::Uno, Accion::Todos];
+const ACCIONES: [Accion; 9] =
+    [Accion::Desplegar, Accion::Anterior, Accion::Siguiente, Accion::Mayus, Accion::Palabra, Accion::Comodines, Accion::Cerrar, Accion::Uno, Accion::Todos];
 const QUE: i32 = 10;
 const POR: i32 = 12;
 /// El paso de la animación y, tras cambiar el texto, volver a contar (ver `cambiado`).
@@ -55,7 +58,6 @@ thread_local! {
     static AYUDAS: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
     static TEXTOS_AYUDA: RefCell<Vec<Vec<u16>>> = const { RefCell::new(Vec::new()) };
     static CON_POR: Cell<bool> = const { Cell::new(false) };
-    static MAYUS: Cell<bool> = const { Cell::new(false) };
     /// El alto que tiene ahora (el que se ve) y la animación: de dónde, a dónde y por qué paso va.
     static ALTO: Cell<i32> = const { Cell::new(0) };
     static DESDE: Cell<i32> = const { Cell::new(0) };
@@ -98,7 +100,7 @@ fn noche() -> bool {
 
 /// Dónde va cada cosa del panel con este ancho: los botones (por `Accion`, menos 1), las dos casillas y la cuenta.
 struct Sitios {
-    botones: [RECT; 7],
+    botones: [RECT; 9],
     que: RECT,
     por: RECT,
     cuenta: RECT,
@@ -134,11 +136,21 @@ fn sitios(ancho: i32) -> Sitios {
     };
     let x0 = m + b + m;
     // Las casillas encogen lo que haga falta para que los botones quepan en una ventana estrecha (M3).
-    let caja = (ancho - x0 - (3 * b + m) - (b + 2 * m)).clamp(px(60), px(420));
+    let caja = (ancho - x0 - (5 * b + m) - (b + 2 * m)).clamp(px(60), px(420));
     let caja_por = caja.min(ancho - x0 - uno - todos - 3 * m).max(px(60));
     let que = r(x0, y0, caja);
     let x = que.right + m;
-    let botones = [r(m, y0, b), r(x, y0, b), r(x + b, y0, b), r(x + 2 * b, y0, b), r((ancho - m - b).max(x + 3 * b + m), y0, b), r(x0 + caja_por + m, y1, uno), r(x0 + caja_por + 2 * m + uno, y1, todos)];
+    let botones = [
+        r(m, y0, b),
+        r(x, y0, b),
+        r(x + b, y0, b),
+        r(x + 2 * b, y0, b),
+        r(x + 3 * b, y0, b),
+        r(x + 4 * b, y0, b),
+        r((ancho - m - b).max(x + 5 * b + m), y0, b),
+        r(x0 + caja_por + m, y1, uno),
+        r(x0 + caja_por + 2 * m + uno, y1, todos),
+    ];
     let cuenta = RECT { left: que.right - px(8) - cuenta, top: y0, right: que.right - px(8), bottom: y0 + b };
     Sitios { botones, que, por: r(x0, y1, caja_por), cuenta }
 }
@@ -219,6 +231,8 @@ fn crear() -> HWND {
                 con_atajo(tt.buscar_anterior),
                 con_atajo(tt.buscar_siguiente),
                 tt.mayusculas.to_string(),
+                tt.palabra_completa.to_string(),
+                tt.comodines.to_string(),
                 format!("{} (Esc)", tt.cerrar),
                 tt.reemplazar_uno.to_string(),
                 tt.reemplazar_todo.to_string(),
@@ -317,7 +331,52 @@ fn acabar(h: HWND) {
 }
 
 fn mayusculas() -> bool {
-    MAYUS.with(Cell::get)
+    app().cfg.borrow().buscar_mayus
+}
+
+fn palabra() -> bool {
+    app().cfg.borrow().buscar_palabra
+}
+
+fn comodines() -> bool {
+    app().cfg.borrow().buscar_comodines
+}
+
+/// Dónde acaba `q` si sale en `t` justo en `i`: con comodines, `*` es cualquier texto de la línea (lo menos posible) y
+/// `?` una letra. Si no, `Err(true)` cuando un `*` ha llegado al final de la línea sin encajar: tampoco encaja
+/// empezando más adelante en ella (sus trozos caerían igual o más a la derecha, donde ya se ha probado).
+fn encaja(t: &[u16], i: usize, q: &[u16], comodin: bool) -> Result<usize, bool> {
+    if !comodin {
+        return (t.get(i..i + q.len()) == Some(q)).then_some(i + q.len()).ok_or(false);
+    }
+    // Dos punteros: al fallar, solo el último `*` se alarga una letra. Los de antes no hace falta moverlos (cada trozo
+    // ya está lo más a la izquierda posible y ninguno pasa de la línea), así que muchos `*` no la hacen exponencial.
+    let (mut k, mut j) = (i, 0);
+    let mut estrella: Option<(usize, usize)> = None;
+    while j < q.len() {
+        match q[j] {
+            42 => {
+                j += 1;
+                estrella = Some((j, k));
+            }
+            c if t.get(k).is_some_and(|&x| if c == 63 { x != CR } else { x == c }) => (j, k) = (j + 1, k + 1),
+            _ => {
+                let (tras, desde) = estrella.ok_or(false)?;
+                if t.get(desde).is_none_or(|&x| x == CR) {
+                    return Err(true);
+                }
+                estrella = Some((tras, desde + 1));
+                (j, k) = (tras, desde + 1);
+            }
+        }
+    }
+    Ok(k)
+}
+
+/// Con «Palabra completa»: ni letra ni número pegados delante o detrás.
+fn de_palabra(t: &[u16], i: usize, f: usize) -> bool {
+    let letra = |c: Option<&u16>| c.and_then(|&c| char::from_u32(c as u32)).is_some_and(|c| c.is_alphanumeric() || c == '_');
+    !letra(i.checked_sub(1).and_then(|k| t.get(k))) && !letra(t.get(f))
 }
 
 fn minusculas(s: &[u16]) -> Vec<u16> {
@@ -331,25 +390,55 @@ fn minusculas(s: &[u16]) -> Vec<u16> {
 struct Hecho {
     texto: Vec<u16>,
     minusculas: Option<Vec<u16>>,
-    buscado: Option<(Vec<u16>, bool)>,
-    donde: Rc<Vec<usize>>,
+    buscado: Option<(Vec<u16>, (bool, bool, bool))>,
+    donde: Rc<Vec<(usize, usize)>>,
 }
 
 thread_local! {
     static HECHO: RefCell<Option<Hecho>> = const { RefCell::new(None) };
 }
 
-/// Dónde empieza cada vez que sale `q` en el texto, sin solaparse (como al reemplazar todo).
-fn coincidencias(q: &[u16]) -> Rc<Vec<usize>> {
+/// Dónde empieza y cuánto mide cada vez que sale `q` en `donde`, sin solaparse (como al reemplazar todo).
+fn buscar_en(donde: &[u16], q: &[u16], entera: bool, comodin: bool) -> Vec<(usize, usize)> {
+    let mut r = Vec::new();
+    let mut i = 0;
+    // Sin comodines, lo de siempre: el primer carácter se busca rápido.
+    let primero = q.first().copied().filter(|&c| !comodin || (c != 42 && c != 63));
+    while !q.is_empty() && i < donde.len() {
+        if let Some(c) = primero {
+            match donde[i..].iter().position(|&x| x == c) {
+                Some(k) => i += k,
+                None => break,
+            }
+        }
+        match encaja(donde, i, q, comodin) {
+            Ok(f) if f > i && (!entera || de_palabra(donde, i, f)) => {
+                r.push((i, f - i));
+                i = f;
+            }
+            // Si no, una línea larga sería cuadrática: cada inicio volvería a recorrerla hasta el final.
+            Err(true) => match donde[i..].iter().position(|&x| x == CR) {
+                Some(k) => i += k + 1,
+                None => break,
+            },
+            _ => i += 1,
+        }
+    }
+    r
+}
+
+/// Las del texto entero.
+fn coincidencias(q: &[u16]) -> Rc<Vec<(usize, usize)>> {
     let t = ventana::texto();
     let mayus = mayusculas();
+    let modo = (mayus, palabra(), comodines());
     HECHO.with(|c| {
         let mut c = c.borrow_mut();
         let h = match &mut *c {
             Some(h) if h.texto == t => h,
             c => c.insert(Hecho { texto: t, minusculas: None, buscado: None, donde: Rc::default() }),
         };
-        if h.buscado.as_ref().is_none_or(|(b, m)| b != q || *m != mayus) {
+        if h.buscado.as_ref().is_none_or(|(b, m)| b != q || *m != modo) {
             if !mayus && h.minusculas.is_none() {
                 h.minusculas = Some(minusculas(&h.texto));
             }
@@ -357,18 +446,9 @@ fn coincidencias(q: &[u16]) -> Rc<Vec<usize>> {
                 Some(m) if !mayus => (m, minusculas(q)),
                 _ => (&h.texto, q.to_vec()),
             };
-            let mut r = Vec::new();
-            let mut i = 0;
-            while !q2.is_empty() && i + q2.len() <= donde.len() {
-                if donde[i..i + q2.len()] == q2[..] {
-                    r.push(i);
-                    i += q2.len();
-                } else {
-                    i += 1;
-                }
-            }
-            h.donde = Rc::new(r);
-            h.buscado = Some((q.to_vec(), mayus));
+            let (_, entera, comodin) = modo;
+            h.donde = Rc::new(buscar_en(donde, &q2, entera, comodin));
+            h.buscado = Some((q.to_vec(), modo));
         }
         h.donde.clone()
     })
@@ -386,7 +466,7 @@ fn contar() {
         if donde.is_empty() {
             ws(tt.sin_resultados)
         } else {
-            let esta = donde.binary_search(&s).ok().filter(|_| e - s == q.len());
+            let esta = donde.binary_search_by_key(&s, |x| x.0).ok().filter(|&k| e - s == donde[k].1);
             ws(&con(&con(tt.de_total, esta.map_or("–".to_string(), |k| (k + 1).to_string())), donde.len()))
         }
     };
@@ -405,8 +485,8 @@ fn al_escribir() {
         let ed = app().ed.get();
         let (s, _) = editor::seleccion(ed);
         let donde = coincidencias(&q);
-        if let Some(&i) = donde.iter().find(|&&i| i >= s).or(donde.first()) {
-            editor::seleccionar(ed, i, i + q.len());
+        if let Some(&(i, n)) = donde.iter().find(|x| x.0 >= s).or(donde.first()) {
+            editor::seleccionar(ed, i, i + n);
             ventana::ver_cursor();
             ventana::estado();
         }
@@ -426,23 +506,23 @@ pub fn buscar(adelante: bool) {
     let (s, e) = editor::seleccion(ed);
     let donde = coincidencias(&q);
     let (r, vuelta) = if adelante {
-        match donde.iter().find(|&&i| i >= e) {
-            Some(&i) => (Some(i), ""),
+        match donde.iter().find(|x| x.0 >= e) {
+            Some(&x) => (Some(x), ""),
             None => (donde.first().copied(), t().vuelta_principio),
         }
     } else {
-        match donde.iter().rev().find(|&&i| i < s) {
-            Some(&i) => (Some(i), ""),
+        match donde.iter().rev().find(|x| x.0 < s) {
+            Some(&x) => (Some(x), ""),
             None => (donde.last().copied(), t().vuelta_final),
         }
     };
-    let Some(i) = r else {
+    let Some((i, n)) = r else {
         ventana::poner_mensaje(&con(t().no_encuentra, String::from_utf16_lossy(&q)));
         unsafe { MessageBeep(MB_OK) };
         contar();
         return;
     };
-    editor::seleccionar(ed, i, i + q.len());
+    editor::seleccionar(ed, i, i + n);
     ventana::ver_cursor();
     ventana::poner_mensaje(vuelta);
     ventana::estado();
@@ -456,9 +536,8 @@ pub fn reemplazar() {
     }
     let ed = app().ed.get();
     let (s, e) = editor::seleccion(ed);
-    let sel = ventana::trozo(s, e);
-    let igual = if mayusculas() { sel == q } else { minusculas(&sel) == minusculas(&q) };
-    if igual {
+    // Lo seleccionado es una de las que salen: con comodines, el texto no es igual a lo buscado.
+    if s < e && coincidencias(&q).binary_search(&(s, e - s)).is_ok() {
         editor::sustituir(ed, &texto_ventana(CAJA_POR.with(Cell::get)));
     }
     buscar(true);
@@ -478,10 +557,10 @@ pub fn reemplazar_todo() {
     }
     let mut r = Vec::with_capacity(t0.len());
     let mut i = 0;
-    for &d in donde.iter() {
+    for &(d, n) in donde.iter() {
         r.extend_from_slice(&t0[i..d]);
         r.extend_from_slice(&por);
-        i = d + q.len();
+        i = d + n;
     }
     r.extend_from_slice(&t0[i..]);
     let ed = app().ed.get();
@@ -498,6 +577,57 @@ pub fn reemplazar_todo() {
     let n = donde.len();
     ventana::poner_mensaje(&if n == 1 { t().una_sustitucion.to_string() } else { con(t().sustituciones, n) });
     contar();
+}
+
+// --- Resaltar todas (N7, opcional): un recuadro alrededor de cada una de las que se ven, encima de lo pintado ---
+
+fn resaltar() {
+    let ed = app().ed.get();
+    if !ed.is_null() && app().cfg.borrow().resaltar {
+        unsafe { InvalidateRect(ed, std::ptr::null(), 0) };
+    }
+}
+
+/// Solo con el panel abierto, la opción puesta y algo que buscar; solo las de las líneas que se ven: no cuesta nada en
+/// un archivo grande, ni sin la opción.
+pub fn dibujar_resaltadas(h: HWND) {
+    let a = app();
+    if !a.cfg.borrow().resaltar || panel().is_null() || !abierto() {
+        return;
+    }
+    let q = texto_ventana(CAJA_QUE.with(Cell::get));
+    if q.is_empty() || ventana::solo_ver() {
+        return;
+    }
+    let (desde, hasta) = editor::lineas_visibles(h, 200);
+    // Las líneas a la vista, enteras: con el ajuste, la primera y la última pueden empezar o acabar a medias.
+    let desde = ventana::linea_de(desde).0;
+    let hasta = {
+        let (l, t) = ventana::linea_de(hasta);
+        l + t.len()
+    };
+    let trozo = ventana::trozo(desde, hasta);
+    let donde = if mayusculas() { buscar_en(&trozo, &q, palabra(), comodines()) } else { buscar_en(&minusculas(&trozo), &minusculas(&q), palabra(), comodines()) };
+    let r = editor::formato(h);
+    let color = tema::paleta(noche()).apagado;
+    unsafe {
+        let dc = GetDC(h);
+        let guardado = SaveDC(dc);
+        IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+        let pincel = CreateSolidBrush(color);
+        for &(i, n) in &donde {
+            let i = desde + i;
+            let (p, f) = (editor::posicion(h, i), editor::posicion(h, i + n));
+            let Some(abajo) = editor::bajo_de_linea(h, i) else { continue };
+            // Solo las de una línea a la vista: una partida por el ajuste se queda sin recuadro.
+            if f.y == p.y && f.x > p.x {
+                FrameRect(dc, &RECT { left: p.x - 1, top: p.y, right: f.x + 1, bottom: abajo }, pincel);
+            }
+        }
+        DeleteObject(pincel as _);
+        RestoreDC(dc, guardado);
+        ReleaseDC(h, dc);
+    }
 }
 
 /// El texto ha cambiado con el panel abierto: se vuelve a contar un poco después, no en cada tecla (en un archivo
@@ -530,9 +660,18 @@ fn hacer(accion: Accion) {
         }
         Accion::Anterior => buscar(false),
         Accion::Siguiente => buscar(true),
-        Accion::Mayus => {
-            MAYUS.with(|m| m.set(!m.get()));
+        Accion::Mayus | Accion::Palabra | Accion::Comodines => {
+            {
+                let mut cfg = app().cfg.borrow_mut();
+                let x = match accion {
+                    Accion::Mayus => &mut cfg.buscar_mayus,
+                    Accion::Palabra => &mut cfg.buscar_palabra,
+                    _ => &mut cfg.buscar_comodines,
+                };
+                *x = !*x;
+            }
             contar();
+            resaltar();
         }
         Accion::Cerrar => cerrar(),
         Accion::Uno => reemplazar(),
@@ -737,7 +876,13 @@ fn pintar_panel(h: HWND, dc: HDC) {
                 continue;
             }
             let i = i as i32;
-            if i == pulsado || (accion == Accion::Mayus && mayusculas()) {
+            let puesta = match accion {
+                Accion::Mayus => mayusculas(),
+                Accion::Palabra => palabra(),
+                Accion::Comodines => comodines(),
+                _ => false,
+            };
+            if i == pulsado || puesta {
                 rellenar(mem, r, p.borde);
             } else if i == encima {
                 rellenar(mem, r, p.resalte);
@@ -748,6 +893,9 @@ fn pintar_panel(h: HWND, dc: HDC) {
                 Accion::Anterior => (barras::fuente_iconos(), vec![0xE74A]),
                 Accion::Siguiente => (barras::fuente_iconos(), vec![0xE74B]),
                 Accion::Mayus => (barras::fuente_ui(), ws("Aa")),
+                // «ab» con su raya debajo, como en los editores de código; los comodines, como se escriben.
+                Accion::Palabra => (barras::fuente_ui(), ws("ab")),
+                Accion::Comodines => (barras::fuente_ui(), ws("*?")),
                 Accion::Cerrar => (barras::fuente_iconos(), vec![0xE711]),
                 Accion::Uno => (barras::fuente_ui(), ws(tt.reemplazar_uno)),
                 Accion::Todos => (barras::fuente_ui(), ws(tt.reemplazar_todo)),
@@ -758,6 +906,13 @@ fn pintar_panel(h: HWND, dc: HDC) {
                 rellenar(mem, &RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 }, p.barra);
             }
             escribir(mem, letra, &texto, *r, DT_CENTER);
+            if accion == Accion::Palabra {
+                let (cx, y) = ((r.left + r.right) / 2, r.bottom - px(8));
+                rellenar(mem, &RECT { left: cx - px(7), top: y, right: cx + px(7), bottom: y + px(1).max(1) }, color);
+                for x in [cx - px(7), cx + px(7) - px(1).max(1)] {
+                    rellenar(mem, &RECT { left: x, top: y - px(3), right: x + px(1).max(1), bottom: y }, color);
+                }
+            }
         }
         BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, viejo);
@@ -827,4 +982,56 @@ pub fn ir_a_linea() {
     editor::seleccionar(ed, pos, pos);
     ventana::ver_cursor();
     ventana::estado();
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    /// La de antes, con vuelta atrás: da lo mismo, pero con muchos `*` tardaba sin fin.
+    fn a_mano(t: &[u16], i: usize, q: &[u16]) -> Option<usize> {
+        match q.first() {
+            None => Some(i),
+            Some(&42) => (i..=t.len()).take_while(|&k| k == i || t[k - 1] != CR).find_map(|k| a_mano(t, k, &q[1..])),
+            Some(&63) => t.get(i).filter(|&&c| c != CR).and_then(|_| a_mano(t, i + 1, &q[1..])),
+            Some(&c) => t.get(i).filter(|&&x| x == c).and_then(|_| a_mano(t, i + 1, &q[1..])),
+        }
+    }
+
+    #[test]
+    fn comodines_como_antes_y_sin_vuelta_atras() {
+        let mut semilla: u64 = 7;
+        let mut azar = |n: usize| {
+            semilla = semilla.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((semilla >> 33) % n as u64) as usize
+        };
+        for _ in 0..20000 {
+            let t: Vec<u16> = (0..azar(12)).map(|_| [97, 98, CR][azar(3)]).collect();
+            let q: Vec<u16> = (0..azar(6)).map(|_| [97, 98, 42, 63][azar(4)]).collect();
+            let i = azar(t.len() + 1);
+            assert_eq!(encaja(&t, i, &q, true).ok(), a_mano(&t, i, &q), "{t:?} {i} {q:?}");
+            // Saltar al final de la línea no se deja ninguna: lo mismo que probando cada inicio.
+            let mut cada = Vec::new();
+            let mut k = 0;
+            while !q.is_empty() && k < t.len() {
+                match a_mano(&t, k, &q).filter(|&f| f > k) {
+                    Some(f) => {
+                        cada.push((k, f - k));
+                        k = f;
+                    }
+                    None => k += 1,
+                }
+            }
+            assert_eq!(buscar_en(&t, &q, false, true), cada, "{t:?} {q:?}");
+        }
+        let t = vec![97u16; 5000];
+        let q: Vec<u16> = [42, 97].repeat(30).into_iter().chain([98]).collect();
+        let antes = std::time::Instant::now();
+        assert_eq!(buscar_en(&t, &q, false, true), Vec::new());
+        assert!(antes.elapsed().as_secs() < 5, "lineal por cada inicio, no exponencial");
+        let t = vec![97u16; 200_000];
+        let antes = std::time::Instant::now();
+        assert_eq!(buscar_en(&t, &[97, 42, 98], false, true), Vec::new());
+        assert!(antes.elapsed().as_secs() < 1, "una línea larga sin lo buscado no es cuadrática");
+    }
 }

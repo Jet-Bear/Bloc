@@ -15,13 +15,13 @@ use windows_sys::Win32::System::Ole::{OleInitialize, CF_UNICODETEXT};
 use windows_sys::Win32::System::Recovery::{RegisterApplicationRestart, RESTART_NO_CRASH, RESTART_NO_HANG};
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
-use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_CANUNDO, EM_SETREADONLY, EM_GETFIRSTVISIBLELINE, EM_LINEFROMCHAR, EM_LINEINDEX, EM_LINESCROLL, EM_UNDO, NMHDR, ODS_DISABLED, ODS_GRAYED, ODS_HOTLIGHT, ODS_NOACCEL, ODS_SELECTED};
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_CANUNDO, EM_CHARFROMPOS, EM_SETREADONLY, EM_GETFIRSTVISIBLELINE, EM_LINEFROMCHAR, EM_LINEINDEX, EM_LINESCROLL, EM_UNDO, NMHDR, ODS_DISABLED, ODS_GRAYED, ODS_HOTLIGHT, ODS_NOACCEL, ODS_SELECTED};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::Shell::{AssocIsDangerous, AssocQueryStringW, DragFinish, DragQueryFileW, ShellExecuteW, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::barras::{self, Barras, Boton, Icono};
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::fichero::{self, Aviso, Cod, Saltos};
 use crate::historial::{self, Historial};
 use crate::textos::t;
@@ -65,6 +65,12 @@ pub mod c {
     pub const IR: u16 = 1021;
     pub const HORA: u16 = 1022;
     pub const PEGAR_TEXTO: u16 = 1023;
+    pub const SUBIR: u16 = 1024;
+    pub const BAJAR: u16 = 1025;
+    pub const DUPLICAR: u16 = 1026;
+    pub const BORRAR_LINEA: u16 = 1027;
+    pub const ORDENAR_AZ: u16 = 1028;
+    pub const ORDENAR_ZA: u16 = 1029;
     pub const NEGRITA: u16 = 1030;
     pub const CURSIVA: u16 = 1031;
     pub const TACHADO: u16 = 1032;
@@ -79,6 +85,16 @@ pub mod c {
     pub const CITA: u16 = 1041;
     pub const TABLA: u16 = 1042;
     pub const ALINEAR: u16 = 1043;
+    pub const SIN_REPETIDAS: u16 = 1044;
+    pub const MAYUSCULAS: u16 = 1045;
+    pub const MINUSCULAS: u16 = 1046;
+    pub const FRASE: u16 = 1047;
+    pub const MAS_SANGRIA: u16 = 1048;
+    pub const MENOS_SANGRIA: u16 = 1049;
+    pub const ENLACE_ABRIR: u16 = 1110;
+    pub const ENLACE_COPIAR: u16 = 1111;
+    pub const ENLACE_QUITAR: u16 = 1112;
+    pub const ENLACE_SEPARAR: u16 = 1113;
     pub const AJUSTE: u16 = 1050;
     pub const BARRA: u16 = 1051;
     pub const NOCHE: u16 = 1052;
@@ -90,7 +106,9 @@ pub mod c {
     pub const MARCAS: u16 = 1058;
     pub const NUEVOS_MD: u16 = 1059;
     pub const COD: u16 = 1060; // UTF-8, UTF-8 con BOM, UTF-16 LE, UTF-16 BE, ANSI
-    pub const CONTRARIO: u16 = 1069;
+    pub const OPCIONES: u16 = 1065;
+    pub const ENCIMA: u16 = 1066;
+    pub const INDICE: u16 = 1067;
     pub const SALTOS: u16 = 1070; // CRLF, LF, CR
     pub const MARGENES: u16 = 1080; // estrechos, normales, anchos, muy anchos
     pub const RECIENTE: u16 = 1090; // los 8 de Archivo › Recientes
@@ -105,6 +123,8 @@ const SEGUIR: i32 = 10;
 const ANADIR: i32 = 11;
 const SUSTITUIR: i32 = 12;
 const OTRO_NOMBRE: i32 = 13;
+const RECUPERAR: i32 = 14;
+const DESCARTAR: i32 = 15;
 
 type ClaveRaya = (bool, bool, u16, i32, i32, i32, i32, String);
 /// Lo que cambia dónde van las rayas que se ven: su forma, el desplazamiento y el alto de lo que se ve.
@@ -161,6 +181,10 @@ pub struct App {
     escrito: Cell<Option<SystemTime>>,
     /// La nota para la próxima vez, si la enseña esta ventana, y la vez que se escribió (ver `nota::Nota::serie`).
     nota: RefCell<Option<(nota::Tenencia, u64)>>,
+    /// Los cambios de la vista previa que enseña esta ventana sin guardar (K14): se borran al decidir, como la nota.
+    aparte: RefCell<Option<String>>,
+    /// Donde propone guardar un documento sin archivo: la carpeta de «Nueva nota con Bloc» (N3).
+    carpeta: RefCell<Option<PathBuf>>,
     pub md: Cell<bool>,
     /// Markdown con formato en vivo: hay copia del texto y deshacer propio.
     pub vivo: Cell<bool>,
@@ -222,6 +246,8 @@ pub struct App {
     pareja: Cell<Option<(usize, u8)>>,
     /// La vista previa del Explorador (ver `vista`): sin barras ni menús, solo para leer.
     vista: Cell<bool>,
+    /// La vista previa, editando (vista.rs).
+    editando: Cell<bool>,
     /// El modo de noche guardado, mientras esta ventana lleva el contrario al de otra (M10): es el que se guarda al
     /// cerrar, salvo que se cambie a mano.
     noche_guardada: Cell<Option<bool>>,
@@ -302,6 +328,8 @@ fn nueva_app() -> &'static App {
         raro: Cell::new(false),
         escrito: Cell::new(None),
         nota: RefCell::new(None),
+        aparte: RefCell::new(None),
+        carpeta: RefCell::new(None),
         md: Cell::new(false),
         vivo: Cell::new(false),
         aplicando: Cell::new(false),
@@ -333,6 +361,7 @@ fn nueva_app() -> &'static App {
         forzado: Cell::new(None),
         pareja: Cell::new(None),
         vista: Cell::new(false),
+        editando: Cell::new(false),
         noche_guardada: Cell::new(None),
         imagenes: RefCell::new(HashMap::new()),
         clave_imagenes: Cell::new(None),
@@ -395,7 +424,7 @@ pub fn vista(padre: HWND, r: &RECT) -> HWND {
     a.vista.set(true);
     {
         let mut cfg = a.cfg.borrow_mut();
-        (cfg.marcas, cfg.ajuste, cfg.barra, cfg.zoom, cfg.corrector, cfg.copia) = (false, true, false, 100, false, false);
+        (cfg.marcas, cfg.ajuste, cfg.barra, cfg.zoom, cfg.corrector, cfg.copia, cfg.indice) = (false, true, false, 100, false, false, false);
         cfg.noche = noche_vista();
     }
     let clase = registrar_clase();
@@ -439,6 +468,28 @@ pub fn vista_cargar(l: fichero::Leido, md: bool) {
     cargar_como(l.texto, None, l.cod, l.saltos, l.nulos, md);
 }
 
+/// La vista previa pasa a editar (vista.rs) o vuelve a solo ver. Lo largo se pone sin deshacer: al editar, vuelve.
+pub fn vista_editar(si: bool) {
+    let a = app();
+    a.editando.set(si);
+    enviar(a.ed.get(), EM_SETREADONLY, !si as usize, 0);
+    if si {
+        editor::deshacer_nativo(a.ed.get(), !a.vivo.get());
+    }
+}
+
+/// Los atajos de la vista previa editando: allí no hay menú que los traduzca.
+pub fn vista_atajo(vk: u16) -> bool {
+    match vk {
+        0x53 => crate::vista::guardar(),
+        0x5A if pulsada(VK_SHIFT) => accion(rehacer),
+        0x5A => accion(deshacer),
+        0x59 => accion(rehacer),
+        _ => return false,
+    }
+    true
+}
+
 /// Lo que falta de un texto largo de la vista previa, al final y sin deshacer.
 pub fn vista_anadir(t: &[u16]) {
     let ed = app().ed.get();
@@ -446,7 +497,9 @@ pub fn vista_anadir(t: &[u16]) {
     editor::anadir(ed, t);
 }
 
-pub fn ejecutar(archivo: Option<OsString>, instalado: bool) -> i32 {
+/// Con `nota` (N3), una en blanco sin reabrir lo de la última vez y, si la trae, con la carpeta donde guardarla.
+/// `reabierta`: la ha abierto otra al reabrir lo de la última vez (N8).
+pub fn ejecutar(archivo: Option<OsString>, instalado: bool, nota: Option<Option<PathBuf>>, reabierta: bool) -> i32 {
     unsafe {
         OleInitialize(std::ptr::null());
         // Solo la de Windows: por su nombre, se buscaría antes junto al .exe (una copia puesta ahí en la carpeta de red).
@@ -501,7 +554,14 @@ pub fn ejecutar(archivo: Option<OsString>, instalado: bool) -> i32 {
             }
         }
         let recuperada = crate::copia::recuperar();
-        abrir_inicial(archivo);
+        let primera = primera_ventana() && !reabierta;
+        match nota {
+            Some(carpeta) => {
+                *a.carpeta.borrow_mut() = carpeta.and_then(|c| std::path::absolute(c).ok()).filter(|c| c.is_dir());
+                cargar(Vec::new(), None, Cod::Utf8, Saltos::Crlf, false);
+            }
+            None => abrir_inicial(archivo, primera),
+        }
         if recuperada {
             poner_mensaje(t().recuperado);
         }
@@ -576,12 +636,17 @@ fn crear_atajos() -> HACCEL {
         (FVIRTKEY | FALT, l(b'Z'), c::AJUSTE),
         (ctrl_mayus, l(b'D'), c::NOCHE),
         (ctrl_mayus, l(b'M'), c::MARCAS),
+        (ctrl_mayus, l(b'O'), c::INDICE),
         (ctrl, VK_OEM_PLUS, c::ACERCAR),
         (ctrl, VK_ADD, c::ACERCAR),
         (ctrl, VK_OEM_MINUS, c::ALEJAR),
         (ctrl, VK_SUBTRACT, c::ALEJAR),
         (ctrl, l(b'0'), c::NORMAL),
         (ctrl, VK_NUMPAD0, c::NORMAL),
+        (FVIRTKEY | FALT, VK_UP, c::SUBIR),
+        (FVIRTKEY | FALT, VK_DOWN, c::BAJAR),
+        (FVIRTKEY | FALT | FSHIFT, VK_DOWN, c::DUPLICAR),
+        (ctrl_mayus, l(b'K'), c::BORRAR_LINEA),
     ]
     .iter()
     .map(|&(f, k, id)| ACCEL { fVirt: f, key: k, cmd: id })
@@ -618,14 +683,23 @@ fn mensaje_ventana(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             0
         }
         // Sin barra de título, la franja de arriba es la que se arrastra para mover la ventana (y se pinta como la barra).
+        // En la vista previa, la franja de abajo (vista.rs), entre sus controles.
         WM_ERASEBKGND => {
-            let t = tira();
-            if t > 0 {
+            let (t, abajo, franja) = (tira(), crate::vista::alto(), crate::indice::franja());
+            if t > 0 || abajo > 0 || franja.is_some() {
                 let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                 unsafe {
                     GetClientRect(h, &mut rc);
                     let pincel = CreateSolidBrush(tema::paleta(a.cfg.borrow().noche).barra);
-                    FillRect(wp as HDC, &RECT { bottom: t, ..rc }, pincel);
+                    if t > 0 {
+                        FillRect(wp as HDC, &RECT { bottom: t, ..rc }, pincel);
+                    }
+                    if abajo > 0 {
+                        FillRect(wp as HDC, &RECT { top: rc.bottom - abajo, ..rc }, pincel);
+                    }
+                    if let Some(f) = franja {
+                        FillRect(wp as HDC, &f, pincel);
+                    }
                     DeleteObject(pincel as _);
                 }
             }
@@ -667,9 +741,23 @@ fn mensaje_ventana(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if (wp >> 16) as u32 == EN_CHANGE {
                     editor::al_cambiar();
                 }
+            } else if a.vista.get() {
+                crate::vista::boton((wp & 0xFFFF) as u16);
+            } else if lp != 0 && lp as HWND == crate::indice::lista() {
+                // Los avisos de la lista del índice no son órdenes: sus clics y teclas los atiende indice.rs.
             } else {
                 accion(|| comando((wp & 0xFFFF) as u16));
             }
+            0
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN if a.vista.get() => crate::vista::color(wp as HDC, a.cfg.borrow().noche),
+        WM_CTLCOLORLISTBOX if !a.vista.get() => crate::indice::color(wp as HDC),
+        WM_DRAWITEM if wp == crate::indice::ID_INDICE => {
+            crate::indice::dibujar(unsafe { &*(lp as *const DRAWITEMSTRUCT) });
+            1
+        }
+        crate::vista::WM_GUARDIA => {
+            crate::vista::respuesta();
             0
         }
         WM_NOTIFY => {
@@ -749,6 +837,10 @@ fn mensaje_ventana(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             mirar_tablas();
             0
         }
+        WM_TIMER if wp == crate::indice::RELOJ => {
+            crate::indice::reloj();
+            0
+        }
         WM_TIMER if wp == crate::copia::RELOJ => {
             crate::copia::reloj(h, || {
                 (a.cambiado.get() && a.cfg.borrow().copia).then(|| {
@@ -784,18 +876,35 @@ fn mensaje_ventana(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_ENDSESSION => {
             // La vista previa no guarda nada: su configuración es la suya (sin barra, al 100 %...), no la de Bloc.
             if wp != 0 && !a.vista.get() {
+                recordar_sitio();
                 guardar_config();
+            } else if wp != 0 {
+                crate::vista::irse();
             }
             0
         }
         WM_CLOSE => {
             if puedo_cerrar() {
+                recordar_sitio();
+                // N8: la última ventana deja apuntado su archivo para la próxima vez; las demás se quitan. Con el cerrojo
+                // desde antes de mirar hasta que esta ya no se ve: dos que se cierran a la vez no se creen las dos que
+                // queda otra.
+                let listas = config::cerrojo_listas();
+                if recordar() && otra_ventana() {
+                    config::cambiar_abierta(a.ruta.borrow().as_deref(), None);
+                }
                 guardar_config();
+                unsafe { ShowWindow(h, SW_HIDE) };
+                soltar_primera();
+                drop(listas);
                 unsafe { DestroyWindow(h) };
             }
             0
         }
         WM_DESTROY => {
+            if a.vista.get() {
+                crate::vista::irse();
+            }
             unsafe { RemovePropW(h, PROP_NOCHE.as_ptr()) };
             // Solo se llega aquí con lo de esta ventana guardado, descartado o en la nota.
             crate::copia::borrar(h);
@@ -847,6 +956,8 @@ fn botones() -> Vec<Boton> {
         boton(c::NUMERADA, Numerada, t.numerada, false),
         boton(c::CASILLAS, Simbolo(0xE9D5), t.casillas, false),
         boton(c::CITA, Cita, t.cita, false),
+        boton(c::MENOS_SANGRIA, Simbolo(0xE290), t.menos_sangria, true),
+        boton(c::MAS_SANGRIA, Simbolo(0xE291), t.mas_sangria, false),
         boton(c::TABLA, Simbolo(0xE80A), t.tabla, true),
         boton(c::ALINEAR, Simbolo(0xE8E4), t.alinear, false),
         boton(c::BUSCAR, Simbolo(0xE721), t.buscar, true).a_la_derecha(),
@@ -916,9 +1027,13 @@ fn crear_menu(h: HWND) {
         }
         raya(edicion);
         anadir(edicion, c::HORA, t.hora_fecha);
+        raya(edicion);
+        submenu(edicion, menu_lineas(), t.lineas);
+        anadir(edicion, c::MAS_SANGRIA, t.mas_sangria);
+        anadir(edicion, c::MENOS_SANGRIA, t.menos_sangria);
 
         let ver = CreatePopupMenu();
-        for (id, s) in [(c::AJUSTE, t.ajuste), (c::BARRA, t.barra_estado), (c::NOCHE, t.noche), (c::CORRECTOR, t.corrector), (c::MARCAS, t.marcas), (c::NUEVOS_MD, t.nuevos_md), (c::CONTRARIO, t.contrario)] {
+        for (id, s) in [(c::AJUSTE, t.ajuste), (c::BARRA, t.barra_estado), (c::NOCHE, t.noche), (c::CORRECTOR, t.corrector), (c::MARCAS, t.marcas), (c::NUEVOS_MD, t.nuevos_md), (c::ENCIMA, t.encima), (c::INDICE, t.indice)] {
             anadir(ver, id, s);
         }
         raya(ver);
@@ -933,6 +1048,8 @@ fn crear_menu(h: HWND) {
         for (id, s) in [(c::ACERCAR, t.acercar), (c::ALEJAR, t.alejar), (c::NORMAL, t.tamano_normal)] {
             anadir(ver, id, s);
         }
+        raya(ver);
+        anadir(ver, c::OPCIONES, t.opciones);
 
         submenu(barra, archivo, t.m_archivo);
         submenu(barra, edicion, t.m_edicion);
@@ -1018,8 +1135,8 @@ fn titulo_segun_alto(alto: i32) -> bool {
     true
 }
 
-/// La barra de botones arriba, debajo el panel de buscar (con el alto que tenga mientras se despliega), el texto y la
-/// barra de estado. Ninguna franja pasa del 25 % del alto de la ventana (M3): la que no cabe se esconde mientras tanto
+/// La barra de botones arriba, debajo el panel de buscar (con el alto que tenga mientras se despliega), el texto (con el
+/// índice a su izquierda) y la barra de estado. Ninguna franja pasa del 25 % del alto de la ventana (M3): la que no cabe se esconde mientras tanto
 /// (el panel de buscar, primero a solo su fila de buscar) y sus teclas siguen yendo; lo elegido en «Ver» no cambia.
 pub fn colocar() {
     let a = app();
@@ -1027,7 +1144,8 @@ pub fn colocar() {
     unsafe { GetClientRect(a.hwnd.get(), &mut rc) };
     let (w, h) = (rc.right, rc.bottom);
     if a.vista.get() {
-        unsafe { MoveWindow(a.ed.get(), 0, 0, w, h, 1) };
+        unsafe { MoveWindow(a.ed.get(), 0, 0, w, h - crate::vista::alto(), 1) };
+        crate::vista::colocar(w, h);
         margenes();
         return;
     }
@@ -1061,20 +1179,32 @@ pub fn colocar() {
         abajo = 0;
     }
     let texto = tira + arriba + panel;
+    let medio = (h - texto - abajo).max(0);
+    let (indice, izq) = (crate::indice::lista(), crate::indice::ancho(w));
     // Todos de una vez: se repintan juntos y no uno tras otro.
     unsafe {
-        let mut d = BeginDeferWindowPos(4);
-        let mut sitios = vec![(a.botones.get(), tira, arriba), (a.estado.get(), h - abajo, abajo), (a.ed.get(), texto, (h - texto - abajo).max(0))];
+        let mut d = BeginDeferWindowPos(5);
+        let mut sitios = vec![(a.botones.get(), 0, tira, w, arriba, 0), (a.estado.get(), 0, h - abajo, w, abajo, 0), (a.ed.get(), izq, texto, w - izq, medio, 0)];
         if !a.buscador.get().is_null() {
-            sitios.push((a.buscador.get(), tira + arriba, panel));
+            sitios.push((a.buscador.get(), 0, tira + arriba, w, panel, 0));
         }
-        for (v, y, alto) in sitios {
+        if !indice.is_null() {
+            let hueco = crate::indice::hueco().min(medio);
+            sitios.push((indice, 0, texto + hueco, izq, medio - hueco, if izq > 0 { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW }));
+        }
+        for (v, x, y, ancho, alto, ver) in sitios {
             if !d.is_null() {
-                d = DeferWindowPos(d, v, std::ptr::null_mut(), 0, y, w, alto, SWP_NOZORDER | SWP_NOACTIVATE);
+                d = DeferWindowPos(d, v, std::ptr::null_mut(), x, y, ancho, alto, SWP_NOZORDER | SWP_NOACTIVATE | ver);
             }
         }
         if !d.is_null() {
             EndDeferWindowPos(d);
+        }
+        if izq == 0 && !indice.is_null() && GetFocus() == indice {
+            SetFocus(a.ed.get());
+        }
+        if let Some(f) = crate::indice::franja() {
+            InvalidateRect(a.hwnd.get(), &f, 1);
         }
         // Al estrecharse, RichEdit solo repinta lo de dentro del texto: en el margen derecho se quedaba lo que Bloc había
         // dibujado encima (fondos y rayas) con el ancho de antes.
@@ -1177,9 +1307,24 @@ fn comando(id: u16) {
             colocar();
             estado();
         }
-        c::CONTRARIO => {
-            let si = !a.cfg.borrow().contrario;
-            a.cfg.borrow_mut().contrario = si;
+        c::OPCIONES => opciones(),
+        c::SUBIR | c::BAJAR | c::DUPLICAR | c::BORRAR_LINEA | c::ORDENAR_AZ | c::ORDENAR_ZA | c::SIN_REPETIDAS => lineas(id),
+        c::MAYUSCULAS | c::MINUSCULAS | c::FRASE => mayusculas(id),
+        c::MAS_SANGRIA | c::MENOS_SANGRIA => sangrar(id == c::MAS_SANGRIA),
+        c::ENLACE_ABRIR | c::ENLACE_COPIAR | c::ENLACE_QUITAR | c::ENLACE_SEPARAR => orden_de_enlace(id),
+        // Ventana a ventana y sin guardar: una nueva empieza normal.
+        c::ENCIMA => unsafe {
+            let si = GetWindowLongW(a.hwnd.get(), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0;
+            SetWindowPos(a.hwnd.get(), if si { HWND_TOPMOST } else { HWND_NOTOPMOST }, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        },
+        c::INDICE if md => {
+            let si = !a.cfg.borrow().indice;
+            a.cfg.borrow_mut().indice = si;
+            crate::indice::poner();
+            colocar();
+            if si {
+                crate::indice::enfocar();
+            }
         }
         c::NOCHE => {
             a.noche_guardada.set(None);
@@ -1188,6 +1333,7 @@ fn comando(id: u16) {
             tema::menus(si);
             colores();
             buscar::pintar();
+            crate::indice::pintar();
             unsafe { RedrawWindow(a.hwnd.get(), std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW) };
         }
         c::CORRECTOR => {
@@ -1274,14 +1420,26 @@ fn confirmar(pregunta: &str) -> bool {
     mensaje(app().hwnd.get(), pregunta, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
 }
 
-fn abrir_inicial(archivo: Option<OsString>) {
+fn abrir_inicial(archivo: Option<OsString>, primera: bool) {
     let Some(a) = archivo else {
-        if !abrir_nota() {
-            cargar(Vec::new(), None, Cod::Utf8, Saltos::Crlf, false);
+        // N8: lo que estaba abierto vuelve; la nota, si la hay, se queda en esta ventana y lo demás va a otras.
+        let nota = abrir_nota();
+        match reabrir(!nota, primera) {
+            Some(r) => {
+                if !abrir(&r) {
+                    cargar(Vec::new(), None, Cod::Utf8, Saltos::Crlf, false);
+                }
+            }
+            None if !nota => cargar(Vec::new(), None, Cod::Utf8, Saltos::Crlf, false),
+            None => {}
         }
         return;
     };
     let r = std::path::absolute(&a).unwrap_or_else(|_| PathBuf::from(&a));
+    // N8: la primera ventana empieza la lista de cero (las que abre `reabrir` no son la primera: ya la ha vaciado).
+    if recordar() && primera {
+        config::vaciar_abiertas();
+    }
     // Si el archivo existe pero no se puede leer, el documento vacío NO se asocia a él: un Ctrl+S lo machacaría.
     if r.exists() {
         if !abrir(&r) {
@@ -1291,6 +1449,124 @@ fn abrir_inicial(archivo: Option<OsString>) {
         cargar(Vec::new(), Some(r), Cod::Utf8, Saltos::Crlf, false);
         poner_mensaje(t().archivo_nuevo);
     }
+}
+
+/// N8: si Bloc se abre sin archivo y es la primera ventana suya, lo que estaba abierto al cerrar la última o al apagar.
+/// Devuelve el primero para esta ventana (con `para_esta`) y abre los demás en otras: como mucho 20, sin repetir y sin
+/// el que ya tenga esta.
+fn reabrir(para_esta: bool, primera: bool) -> Option<PathBuf> {
+    if !recordar() || !primera {
+        return None;
+    }
+    let minus = |p: &Path| p.as_os_str().to_string_lossy().to_lowercase();
+    let mut vistas: Vec<String> = app().ruta.borrow().as_deref().map(minus).into_iter().collect();
+    let mut lista = Vec::new();
+    {
+        // Leer y vaciar, de una vez; sin el cerrojo, la lista se queda para la próxima.
+        let _c = config::cerrojo_listas()?;
+        for p in config::abiertas() {
+            let m = minus(&p);
+            if lista.len() < 20 && !vistas.contains(&m) {
+                vistas.push(m);
+                lista.push(p);
+            }
+        }
+        config::vaciar_abiertas();
+        // La de la nota que ya tiene esta ventana sigue apuntada.
+        config::cambiar_abierta(None, app().ruta.borrow().as_deref());
+    }
+    let (mut lista, dormidas) = existentes(lista);
+    // Las de una carpeta de red que no ha contestado a tiempo no se abren, pero siguen apuntadas para la próxima vez.
+    for p in &dormidas {
+        config::cambiar_abierta(None, Some(p));
+    }
+    let primero = if para_esta && !lista.is_empty() { Some(lista.remove(0)) } else { None };
+    if let Ok(exe) = std::env::current_exe() {
+        for p in lista {
+            let _ = std::process::Command::new(&exe).env("BLOC_REABIERTA", "1").arg(p).spawn();
+        }
+    }
+    primero
+}
+
+/// Las que siguen ahí, cada una mirada en su hilo: una carpeta de red caída tarda en contestar y congelaría la ventana.
+/// Aparte, las que no han contestado en 1,5 s (no se sabe si están).
+fn existentes(lista: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (i, p) in lista.iter().enumerate() {
+        let (tx, p) = (tx.clone(), p.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send((i, p.is_file()));
+        });
+    }
+    drop(tx);
+    let fin = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    let mut esta = vec![None; lista.len()];
+    while let Ok((i, si)) = rx.recv_timeout(fin.saturating_duration_since(std::time::Instant::now())) {
+        esta[i] = Some(si);
+    }
+    let (mut si, mut dormidas) = (Vec::new(), Vec::new());
+    for (p, e) in lista.into_iter().zip(esta) {
+        match e {
+            Some(true) => si.push(p),
+            Some(false) => {}
+            None => dormidas.push(p),
+        }
+    }
+    (si, dormidas)
+}
+
+/// N8: la primera ventana de Bloc es la que crea `Local\Bloc.Primera`. Cada una lo tiene abierto hasta que se cierra
+/// (`soltar_primera`): mientras quede alguna, existe. Con BLOC_REGISTRO (las pruebas), con su huella, como la guardia.
+fn primera_ventana() -> bool {
+    let prueba = std::env::var("BLOC_REGISTRO").map_or(String::new(), |r| format!(".{:016x}", crate::guardia::huella(r.as_bytes())));
+    let m = unsafe { CreateMutexW(std::ptr::null(), 0, ws(&format!(r"Local\Bloc.Primera{prueba}")).as_ptr()) };
+    let creado = !m.is_null() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
+    PRIMERA.with(|p| p.set(m));
+    creado
+}
+
+fn soltar_primera() {
+    let m = PRIMERA.with(|p| p.replace(std::ptr::null_mut()));
+    if !m.is_null() {
+        unsafe { CloseHandle(m) };
+    }
+}
+
+thread_local!(static PRIMERA: Cell<HANDLE> = const { Cell::new(std::ptr::null_mut()) });
+
+/// N8 con la opción puesta. Las pruebas lo quitan con BLOC_SIN_RECORDAR: cada una espera su archivo como lo dejó.
+fn recordar() -> bool {
+    let a = app();
+    a.cfg.borrow().recordar && !a.vista.get() && std::env::var_os("BLOC_SIN_RECORDAR").is_none()
+}
+
+/// ¿Hay otra ventana de Bloc abierta (no la vista previa, que no se ve como ventana)?
+fn otra_ventana() -> bool {
+    let clase = ws("BlocVentana");
+    let yo = app().hwnd.get();
+    let mut h = std::ptr::null_mut();
+    loop {
+        h = unsafe { FindWindowExW(std::ptr::null_mut(), h, clase.as_ptr(), std::ptr::null()) };
+        if h.is_null() {
+            return false;
+        }
+        if h != yo && unsafe { IsWindowVisible(h) } != 0 {
+            return true;
+        }
+    }
+}
+
+/// N8: dónde está el cursor y la primera línea a la vista, para volver ahí la próxima vez que se abra.
+fn recordar_sitio() {
+    let a = app();
+    if !recordar() || a.ed.get().is_null() {
+        return;
+    }
+    let Some(r) = a.ruta.borrow().clone() else { return };
+    let ed = a.ed.get();
+    let linea = enviar(ed, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    config::poner_sitio(&r, editor::seleccion(ed).0, linea);
 }
 
 fn nuevo() {
@@ -1314,7 +1590,8 @@ fn dialogo(guardar: bool) -> Option<PathBuf> {
     let texto = format!("{}\0*.txt\0", t.filtro_texto);
     let markdown = "Markdown (*.md)\0*.md;*.markdown\0";
     let filtro = ws(&if guardar { format!("{texto}{markdown}{todos}") } else { format!("{todos}{texto}{markdown}") });
-    let dir = actual.as_deref().and_then(Path::parent).map(|d| crate::w::ws_os(d.as_os_str()));
+    let carpeta = actual.as_deref().and_then(Path::parent).map(Path::to_path_buf).or_else(|| a.carpeta.borrow().clone().filter(|_| guardar));
+    let dir = carpeta.map(|d| crate::w::ws_os(d.as_os_str()));
     let md = a.md.get();
     let ext = ws(if md { "md" } else { "txt" });
     let mut o: OPENFILENAMEW = unsafe { std::mem::zeroed() };
@@ -1387,8 +1664,44 @@ pub fn abrir(r: &Path) -> bool {
         Aviso::Ninguno => String::new(),
     };
     poner_mensaje(&msg);
+    if !a.vista.get() && cambios_de_la_vista(r) {
+        crate::config::poner_reciente(r);
+        return true;
+    }
     poner_hora_si_log();
     crate::config::poner_reciente(r);
+    true
+}
+
+/// Lo que se cambió en la vista previa de este archivo y no se guardó: si se quiere recuperar, se enseña sin guardar, con
+/// la hora del archivo que leyó la vista, así que Ctrl+S avisa si alguien lo ha cambiado desde entonces.
+fn cambios_de_la_vista(r: &Path) -> bool {
+    let a = app();
+    let nombre = crate::guardia::nombre_aparte(r);
+    let mismo = |p: &Path| p.as_os_str().to_string_lossy().to_lowercase() == r.as_os_str().to_string_lossy().to_lowercase();
+    let Some(n) = nota::leer_como(&nombre).filter(|n| n.ruta.as_deref().is_some_and(mismo)) else { return false };
+    // Lo manda la vista previa, que va con integridad baja: lo que haya podido escribir otro proceso así no se carga sin
+    // que se vea y se decida. Esc lo deja para otra vez. Recuperar, apagado el primer segundo: un Intro que iba de camino
+    // no lo carga.
+    let t = t();
+    let lineas = crate::guardia::cambiadas(&texto(), &n.texto);
+    let cuantas = if lineas == 1 { t.confirmar_linea.to_string() } else { con(t.confirmar_lineas, lineas) };
+    let archivo = r.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match dialogo::preguntar_con_pausa(&con(t.recuperar_vista, archivo), &[(RECUPERAR, t.b_recuperar), (DESCARTAR, t.b_descartar)], Some(&cuantas)) {
+        RECUPERAR => {}
+        DESCARTAR => {
+            nota::borrar_como(&nombre);
+            return false;
+        }
+        _ => return false,
+    }
+    cargar_como(n.texto, Some(r.to_path_buf()), n.cod, n.saltos, false, n.md);
+    a.cambiado.set(true);
+    a.escrito.set(n.escrito);
+    a.aparte.replace(Some(nombre));
+    titulo();
+    poner_mensaje(t.vista_sin_guardar);
+    estado();
     true
 }
 
@@ -1449,6 +1762,13 @@ fn cargar(texto: Vec<u16>, ruta: Option<PathBuf>, cod: Cod, saltos: Saltos, nulo
 }
 
 fn cargar_como(texto: Vec<u16>, ruta: Option<PathBuf>, cod: Cod, saltos: Saltos, nulos: bool, md: bool) {
+    recordar_sitio();
+    if recordar() {
+        let vieja = app().ruta.borrow().clone();
+        if vieja != ruta {
+            config::cambiar_abierta(vieja.as_deref(), ruta.as_deref());
+        }
+    }
     let a = app();
     let ed = a.ed.get();
     crate::copia::borrar(a.hwnd.get());
@@ -1458,6 +1778,9 @@ fn cargar_como(texto: Vec<u16>, ruta: Option<PathBuf>, cod: Cod, saltos: Saltos,
         editor::deshacer_nativo(ed, !vivo);
         // Primero se vacía: dar formato al texto que se va a quitar cuesta segundos si es grande.
         editor::poner_texto(ed, &[]);
+        // La barra de botones y el índice, con el control vacío: colocarlos con el texto ya puesto lo vuelve a
+        // repartir en líneas entero (un .md de 50 KB tardaba el doble en abrirse con el índice).
+        modo_md(md);
         aplicar_formato_base();
         // Antes del texto: cambiarlos después obliga a colocarlo otra vez.
         margenes();
@@ -1492,13 +1815,19 @@ fn cargar_como(texto: Vec<u16>, ruta: Option<PathBuf>, cod: Cod, saltos: Saltos,
         *a.copia.borrow_mut() = Vec::new();
     }
     editor::seleccionar(ed, 0, 0);
+    // N8: donde se dejó.
+    let sitio = if recordar() { a.ruta.borrow().as_deref().and_then(config::sitio) } else { None };
+    if let Some((pos, linea)) = sitio.filter(|x| x.0 <= editor::largo(ed)) {
+        editor::seleccionar(ed, pos, pos);
+        enviar(ed, EM_LINESCROLL, 0, linea as isize - enviar(ed, EM_GETFIRSTVISIBLELINE, 0, 0));
+    }
     a.cod.set(cod);
     a.saltos.set(saltos);
     a.nulos.set(nulos);
     a.invalidos.set(false);
     a.cambiado.set(false);
     a.escrito.set(None);
-    modo_md(md);
+    crate::indice::poner();
     titulo();
     poner_mensaje("");
     estado();
@@ -1561,6 +1890,7 @@ fn modo_md(md: bool) {
     let a = app();
     a.md.set(md);
     unsafe { ShowWindow(a.botones.get(), if md { SW_SHOWNA } else { SW_HIDE }) };
+    crate::indice::poner();
     colocar();
 }
 
@@ -1674,7 +2004,11 @@ fn tras_guardar(g: Guardado) -> bool {
             return false;
         }
     };
-    *a.ruta.borrow_mut() = Some(g.ruta);
+    let vieja = a.ruta.replace(Some(g.ruta));
+    // Guardar como: en lo que estaba abierto, la nueva en lugar de la vieja.
+    if recordar() && vieja != *a.ruta.borrow() {
+        config::cambiar_abierta(vieja.as_deref(), a.ruta.borrow().as_deref());
+    }
     // Si mientras se guardaba se ha elegido otra codificación, se queda la elegida.
     if a.cod.get() == g.cod {
         a.cod.set(usada);
@@ -1777,6 +2111,9 @@ fn mia(n: &Nota) -> bool {
 /// se queda.
 fn decidido() {
     let a = app();
+    if let Some(n) = a.aparte.take() {
+        nota::borrar_como(&n);
+    }
     if a.nota.borrow().is_none() {
         return;
     }
@@ -1813,6 +2150,7 @@ fn elegir(primera: bool) {
                 vista: Vec::new(),
                 inicio: false,
                 editar: false,
+                nueva: false,
                 todas: e.todas,
             }),
             _ => {}
@@ -1863,6 +2201,10 @@ fn seguir(avisar: bool) -> bool {
     }
     drop(cerrojo);
     crate::copia::borrar(a.hwnd.get());
+    // Los cambios de la vista ya van en la nota: si se quedaran, al abrir el archivo saldrían dos veces.
+    if let Some(v) = a.aparte.take() {
+        nota::borrar_como(&v);
+    }
     // Si era la suya o no había, la tiene esta ventana: si al final no se cierra (un apagado que se cancela), sigue
     // siendo la suya.
     let tenencia = a.nota.borrow_mut().take().map(|(t, _)| t);
@@ -1959,9 +2301,13 @@ fn fin_linea(t: &[u16], pos: usize) -> usize {
     t[p..].iter().position(|&c| c == CR).map_or(t.len(), |i| p + i)
 }
 
-/// La vista previa del Explorador: solo para ver.
+/// La vista previa del Explorador: solo para ver, salvo `editando`.
 pub fn solo_ver() -> bool {
     app().vista.get()
+}
+
+pub fn editando() -> bool {
+    app().editando.get()
 }
 
 pub fn deshacer_propio() -> bool {
@@ -2001,6 +2347,10 @@ pub fn archivos_al_pegar(rutas: &[Vec<u16>], con_formato: bool) -> Vec<u16> {
 pub fn imagen_al_pegar(im: &crate::imagen::Imagen) {
     let a = app();
     let t = t();
+    // En la vista previa no se guarda nada junto al archivo (ni se pregunta dónde).
+    if solo_ver() {
+        return;
+    }
     if !a.md.get() {
         poner_mensaje(t.imagen_solo_md);
         return;
@@ -2020,6 +2370,455 @@ pub fn imagen_al_pegar(im: &crate::imagen::Imagen) {
         Err(crate::imagen::Fallo::Grande) => poner_mensaje(t.imagen_grande),
         Err(crate::imagen::Fallo::NoSeEscribe) => poner_mensaje(t.imagen_no_se_guarda),
     }
+}
+
+// --- N4 y N5 (1.5): enlaces ---
+
+/// Un enlace del texto: dónde empieza y acaba entero (`[texto](dirección)` o la dirección suelta), dónde va su texto, a
+/// dónde lleva y si es de Markdown.
+#[derive(Clone)]
+pub struct Enlace {
+    ini: usize,
+    fin: usize,
+    texto: (usize, usize),
+    destino: String,
+    md: bool,
+}
+
+thread_local!(static ENLACE_MENU: RefCell<Option<Enlace>> = const { RefCell::new(None) });
+
+/// El enlace que hay en `p`: en un .md, `[texto](dirección)` fuera del código; en cualquiera, una dirección suelta
+/// (http, https, mailto o www.), sin la puntuación que la sigue. `linea` es la línea de `p`, que empieza en `l`, y
+/// `en_md`, si es de un .md y no de un bloque de código.
+fn enlace_en(linea: &[u16], l: usize, p: usize, en_md: bool) -> Option<Enlace> {
+    let q = p.clamp(l, l + linea.len()) - l;
+    let es = |i: usize, c: u8| linea.get(i) == Some(&(c as u16));
+    if en_md {
+        let mut i = 0;
+        while let Some(k) = linea[i..].iter().position(|&c| c == b'[' as u16) {
+            let abre = i + k;
+            let cierra = linea[abre + 1..].iter().position(|&c| c == b']' as u16).map(|x| abre + 1 + x);
+            let fin = cierra.filter(|&c| es(c + 1, b'(')).and_then(|c| linea[c + 2..].iter().position(|&x| x == b')' as u16).map(|x| c + 2 + x));
+            if let (Some(cierra), Some(fin)) = (cierra, fin) {
+                let ini = if abre > 0 && es(abre - 1, b'!') { abre - 1 } else { abre };
+                if ini <= q && q <= fin {
+                    let destino = String::from_utf16_lossy(&linea[cierra + 2..fin]).split(" \"").next().unwrap_or("").trim().to_string();
+                    return Some(Enlace { ini: l + ini, fin: l + fin + 1, texto: (l + abre + 1, l + cierra), destino, md: true });
+                }
+                i = fin + 1;
+            } else {
+                i = abre + 1;
+            }
+        }
+    }
+    let borde = |c: u16| matches!(c, 9 | 32 | 34 | 40 | 41 | 60 | 62 | 91 | 93);
+    let (mut s, mut e) = (q, q);
+    while s > 0 && !borde(linea[s - 1]) {
+        s -= 1;
+    }
+    while e < linea.len() && !borde(linea[e]) {
+        e += 1;
+    }
+    while e > s && matches!(linea[e - 1], 33 | 39 | 44 | 46 | 58 | 59 | 63) {
+        e -= 1;
+    }
+    let palabra = String::from_utf16_lossy(&linea[s..e]);
+    let minus = palabra.to_ascii_lowercase();
+    let destino = if minus.starts_with("www.") { format!("https://{palabra}") } else { palabra };
+    let direccion = ["http://", "https://", "mailto:"].iter().any(|x| destino.to_ascii_lowercase().starts_with(x)) && destino.len() > 8;
+    (direccion && s <= q && q <= e).then(|| Enlace { ini: l + s, fin: l + e, texto: (l + s, l + e), destino, md: false })
+}
+
+/// El enlace en `p`, leyendo solo su línea: con Ctrl, cada movimiento del ratón lo pregunta. Lo de antes solo se lee en
+/// un .md sin formato vivo (los muy grandes) y con un `[` en la línea, para saber si es código.
+fn enlace_de(p: usize) -> Option<Enlace> {
+    let a = app();
+    let (l, linea) = linea_de(p);
+    let en_md = a.md.get()
+        && linea.contains(&(b'[' as u16))
+        && if a.vivo.get() { abierto_en(&a.copia.borrow(), l).is_none() } else { abierto_en(&trozo(0, l), l).is_none() };
+    enlace_en(&linea, l, p, en_md)
+}
+
+/// La línea en la que está `p` y dónde empieza, pedida al control a trozos.
+pub fn linea_de(p: usize) -> (usize, Vec<u16>) {
+    let n = largo();
+    let p = p.min(n);
+    let mut ini = p;
+    while ini > 0 {
+        let desde = ini.saturating_sub(4096);
+        if let Some(k) = trozo(desde, ini).iter().rposition(|&c| c == CR) {
+            ini = desde + k + 1;
+            break;
+        }
+        ini = desde;
+    }
+    let mut fin = p;
+    while fin < n {
+        let t = trozo(fin, (fin + 4096).min(n));
+        if let Some(k) = t.iter().position(|&c| c == CR) {
+            fin += k;
+            break;
+        }
+        if t.is_empty() {
+            break;
+        }
+        fin += t.len();
+    }
+    (ini, trozo(ini, fin))
+}
+
+/// Lo que un enlace no abre nunca, ni en Bloc, aunque esté en este PC (como mucho enseña dónde está): programas, guiones,
+/// accesos directos e instaladores. Más lo que Windows ejecuta por su cuenta (PATHEXT) y lo que tiene por peligroso al
+/// abrirlo.
+fn ejecutable(p: &Path) -> bool {
+    const NUNCA: [&str; 32] = [
+        "exe", "com", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msc", "msi", "msp", "lnk", "scr", "pif", "cpl", "hta", "reg", "url",
+        "jar", "application", "appref-ms", "appx", "msix", "appinstaller", "inf", "scf", "settingcontent-ms",
+    ];
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let pathext = std::env::var("PATHEXT").unwrap_or_default().to_lowercase();
+    !ext.is_empty()
+        && (NUNCA.contains(&ext.as_str()) || pathext.split(';').any(|x| x.trim_start_matches('.') == ext) || unsafe { AssocIsDangerous(ws(&format!(".{ext}")).as_ptr()) } != 0)
+}
+
+/// Los documentos que un enlace abre con su programa: pdf, imágenes, ofimática, audio y vídeo. Con otro tipo, el
+/// programa que tenga asociado podría ejecutar lo que lleva dentro (html, guiones, comprimidos...).
+fn documento(p: &Path) -> bool {
+    const SI: [&str; 34] = [
+        "pdf", "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "tif", "tiff", "ico", "heic", "doc", "docx", "xls", "xlsx", "xlsm", "ppt", "pptx", "odt", "ods",
+        "odp", "rtf", "csv", "mp3", "wav", "m4a", "flac", "ogg", "mp4", "mkv", "avi", "mov", "webm",
+    ];
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    SI.contains(&ext.as_str())
+}
+
+/// Lo que es texto, para abrirlo en Bloc: las extensiones que Bloc trae como suyas, menos las que se ejecutan.
+fn de_texto(p: &Path) -> bool {
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
+    crate::instalar::EXTENSIONES.contains(&ext.as_str()) && !ejecutable(p)
+}
+
+/// Sin programa con que abrirlo (o sin extensión): abrirlo sacaría «¿Cómo quieres abrir?» o lo intentaría ejecutar.
+fn sin_programa(p: &Path) -> bool {
+    let Some(ext) = p.extension() else { return true };
+    let e = ws(&format!(".{}", ext.to_string_lossy()));
+    let mut b = [0u16; 260];
+    let mut n = b.len() as u32;
+    let r = unsafe { AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME, e.as_ptr(), std::ptr::null(), b.as_mut_ptr(), &mut n) };
+    r != 0
+}
+
+/// Abre su carpeta en el Explorador con el archivo marcado.
+fn ensenar_en_carpeta(p: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    let Some(raiz) = std::env::var_os("SystemRoot") else { return false };
+    let mut arg = OsString::from("/select,\"");
+    arg.push(p);
+    arg.push("\"");
+    std::process::Command::new(PathBuf::from(raiz).join("explorer.exe")).raw_arg(arg).spawn().is_ok()
+}
+
+/// Abre un enlace (N4): solo http, https y mailto, y archivos o carpetas de este PC que existan. Con su programa, solo
+/// los documentos conocidos (`documento`); el texto, en Bloc; lo demás, en su carpeta con el archivo marcado. Lo que no
+/// abre lo dice la barra de estado.
+fn abrir_enlace(e: &Enlace) {
+    let a = app();
+    let d = e.destino.trim();
+    let minus = d.to_ascii_lowercase();
+    let url = ["http://", "https://", "mailto:"].iter().any(|x| minus.starts_with(x));
+    // Lo que ShellExecute podría leer como algo más que una dirección.
+    let raro = d.chars().any(|c| matches!(c, '"' | '<' | '>') || c.is_control() || url && c.is_whitespace());
+    let local = if raro || url { None } else { ruta_local(d, a.ruta.borrow().as_deref()).filter(|p| p.exists()) };
+    if let Some(p) = local.as_ref().filter(|p| !p.is_dir() && de_texto(p)) {
+        if std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(p).spawn()).is_err() {
+            poner_mensaje(&con(t().enlace_no_abre, d));
+        }
+        return;
+    }
+    if let Some(p) = local.as_ref().filter(|p| !p.is_dir() && !(documento(p) && !sin_programa(p))) {
+        if !ensenar_en_carpeta(p) {
+            poner_mensaje(&con(t().enlace_no_abre, d));
+        }
+        return;
+    }
+    let que = if url && !raro { Some(ws(d)) } else { local.map(|p| crate::w::ws_os(p.as_os_str())) };
+    let Some(que) = que else {
+        poner_mensaje(&con(t().enlace_no_abre, d));
+        return;
+    };
+    let r = unsafe { ShellExecuteW(a.hwnd.get(), ws("open").as_ptr(), que.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    if (r as isize) <= 32 {
+        poner_mensaje(&con(t().enlace_no_abre, d));
+    }
+}
+
+/// El enlace en un punto del texto (en píxeles del control), con la opción de Ctrl+clic puesta.
+fn enlace_en_punto(h: HWND, x: i32, y: i32) -> Option<Enlace> {
+    let a = app();
+    if !a.cfg.borrow().enlaces || solo_ver() {
+        return None;
+    }
+    let p = POINTL { x, y };
+    let c = enviar(h, EM_CHARFROMPOS, 0, &p as *const POINTL as isize).max(0) as usize;
+    enlace_de(c)
+}
+
+/// Ctrl+clic en un enlace lo abre en vez de seleccionar (N4). Devuelve si lo ha atendido.
+pub fn clic_en_enlace(h: HWND, x: i32, y: i32) -> bool {
+    let Some(e) = enlace_en_punto(h, x, y) else { return false };
+    abrir_enlace(&e);
+    true
+}
+
+/// Con Ctrl pulsada, la mano sobre un enlace. Sin Ctrl no se mira nada: moverse no cuesta.
+pub fn mano_en_enlace(h: HWND) -> bool {
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe {
+        GetCursorPos(&mut p);
+        ScreenToClient(h, &mut p);
+    }
+    if enlace_en_punto(h, p.x, p.y).is_none() {
+        return false;
+    }
+    unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND)) };
+    true
+}
+
+/// El botón derecho sobre un enlace (N5): Abrir, Copiar la dirección y, en un .md, Quitar el enlace (queda el texto) y
+/// Separar el texto y la dirección (`texto (dirección)`). Cada una se deshace con un Ctrl+Z.
+fn orden_de_enlace(id: u16) {
+    let Some(e) = ENLACE_MENU.with(|x| x.borrow_mut().take()) else { return };
+    let a = app();
+    let t = texto();
+    if e.fin > t.len() {
+        return;
+    }
+    match id {
+        c::ENLACE_ABRIR => abrir_enlace(&e),
+        c::ENLACE_COPIAR => {
+            editor::copiar_texto(a.ed.get(), &u(&e.destino));
+        }
+        c::ENLACE_QUITAR => {
+            let nuevo = t[e.texto.0..e.texto.1].to_vec();
+            cambiar(e.ini, &t[e.ini..e.fin], &nuevo);
+            editor::seleccionar(a.ed.get(), e.ini, e.ini + nuevo.len());
+        }
+        c::ENLACE_SEPARAR => {
+            let nuevo = [&t[e.texto.0..e.texto.1], &u(" (")[..], &u(&e.destino), &u(")")].concat();
+            cambiar(e.ini, &t[e.ini..e.fin], &nuevo);
+            editor::seleccionar(a.ed.get(), e.ini, e.ini + nuevo.len());
+        }
+        _ => {}
+    }
+}
+
+/// Ver › Opciones (N0): lo que se elige se guarda en bloc.ini al momento; el atajo de la nota rápida (N3), en el
+/// registro y en el acceso del menú Inicio.
+fn opciones() {
+    let a = app();
+    let t = t();
+    let opcion = |nombre: &str, nota, si| crate::opciones::Opcion { nombre: nombre.replace('&', ""), nota, si };
+    let mut lista = {
+        let cfg = a.cfg.borrow();
+        [
+            opcion(t.contrario, t.contrario_nota, cfg.contrario),
+            opcion(t.tab_sangra, t.tab_sangra_nota, cfg.tab_sangra),
+            opcion(t.enlaces, t.enlaces_nota, cfg.enlaces),
+            opcion(t.resaltar, t.resaltar_nota, cfg.resaltar),
+            opcion(t.recordar, t.recordar_nota, cfg.recordar),
+            opcion(t.editar_vista, t.editar_vista_nota, crate::instalar::editar_vista()),
+        ]
+    };
+    let antes = crate::instalar::atajo();
+    let mut atajo = antes;
+    if !crate::opciones::preguntar(a.hwnd.get(), a.cfg.borrow().noche, &mut lista, &mut atajo) {
+        return;
+    }
+    if atajo != antes {
+        crate::instalar::poner_atajo(atajo);
+    }
+    let si = lista[5].si;
+    // Cerrar la guardia espera a que acabe: fuera de la ventana.
+    if si != crate::instalar::editar_vista() {
+        std::thread::spawn(move || crate::instalar::poner_editar_vista(si));
+    }
+    let olvidar = a.cfg.borrow().recordar && !lista[4].si;
+    {
+        let mut cfg = a.cfg.borrow_mut();
+        cfg.contrario = lista[0].si;
+        cfg.tab_sangra = lista[1].si;
+        cfg.enlaces = lista[2].si;
+        cfg.resaltar = lista[3].si;
+        cfg.recordar = lista[4].si;
+    }
+    // El ini antes: otra ventana que mire entre medias ya ve la opción quitada y no vuelve a escribir las listas.
+    a.cfg.borrow().guardar();
+    if olvidar {
+        config::olvidar_listas();
+    }
+}
+
+/// La sangría de un .txt (N9): con tabuladores si alguna línea empieza por uno o ninguna va sangrada; si no, con
+/// espacios, de tantos como la sangría más pequeña que haya (de 2 a 8; 4 si no hay ninguna).
+fn sangria_del_archivo(t: &[u16]) -> (bool, usize) {
+    let mut minimo = usize::MAX;
+    for l in t.split(|&c| c == CR).take(20_000) {
+        match l.first() {
+            Some(&9) => return (true, 4),
+            Some(&32) => minimo = minimo.min(l.iter().take_while(|&&c| c == 32).count()),
+            _ => {}
+        }
+    }
+    if minimo == usize::MAX { (true, 4) } else { (false, minimo.clamp(2, 8)) }
+}
+
+/// Si Tab con algo seleccionado sangra las líneas (N9, opcional) en vez de cambiar lo seleccionado por un tabulador.
+pub fn tab_sangra() -> bool {
+    app().cfg.borrow().tab_sangra
+}
+
+// --- N9 (1.5): herramientas de líneas ---
+
+/// Edición › Líneas, también en el botón derecho.
+fn menu_lineas() -> HMENU {
+    let t = t();
+    unsafe {
+        let m = CreatePopupMenu();
+        for (id, s) in [(c::SUBIR, t.subir), (c::BAJAR, t.bajar), (c::DUPLICAR, t.duplicar), (c::BORRAR_LINEA, t.borrar_linea)] {
+            anadir(m, id, s);
+        }
+        raya(m);
+        for (id, s) in [(c::ORDENAR_AZ, t.ordenar_az), (c::ORDENAR_ZA, t.ordenar_za), (c::SIN_REPETIDAS, t.sin_repetidas)] {
+            anadir(m, id, s);
+        }
+        raya(m);
+        for (id, s) in [(c::MAYUSCULAS, t.en_mayusculas), (c::MINUSCULAS, t.en_minusculas), (c::FRASE, t.frase)] {
+            anadir(m, id, s);
+        }
+        m
+    }
+}
+
+/// Las líneas enteras que toca la selección, [ini, fin) sin el último salto (la línea en la que acaba una selección de
+/// varias justo al principio no cuenta), con los párrafos juntados enteros.
+fn lineas_tocadas(t: &[u16]) -> (usize, usize) {
+    let ed = app().ed.get();
+    let (s, e) = editor::seleccion(ed);
+    let (s, e) = (s.min(t.len()), e.min(t.len()));
+    let ini = inicio_linea(t, s);
+    let fin = fin_linea(t, if e > s && e > ini && t[e - 1] == CR { e - 1 } else { e });
+    bloques_enteros(ed, t, ini, fin)
+}
+
+/// Comparar como lo hace Windows en el idioma de quien lo usa: sin distinguir mayúsculas, la ñ y los acentos en su
+/// sitio y los números por su valor.
+fn comparar(x: &[u16], y: &[u16]) -> std::cmp::Ordering {
+    use windows_sys::Win32::Globalization::{CompareStringEx, LINGUISTIC_IGNORECASE, SORT_DIGITSASNUMBERS};
+    let r = unsafe { CompareStringEx(std::ptr::null(), LINGUISTIC_IGNORECASE | SORT_DIGITSASNUMBERS, x.as_ptr(), x.len() as i32, y.as_ptr(), y.len() as i32, std::ptr::null(), std::ptr::null(), 0) };
+    match r {
+        1 => std::cmp::Ordering::Less,
+        3 => std::cmp::Ordering::Greater,
+        _ => x.cmp(y),
+    }
+}
+
+/// Subir, bajar, duplicar o borrar las líneas de la selección, o ordenarlas o quitar las repetidas (sin varias
+/// líneas seleccionadas, las de todo el documento). Cada una se deshace con un Ctrl+Z.
+fn lineas(orden: u16) {
+    let ed = app().ed.get();
+    let t = texto();
+    let (s, e) = editor::seleccion(ed);
+    let (ini, fin) = lineas_tocadas(&t);
+    let bloque = |p: usize| bloques_enteros(ed, &t, inicio_linea(&t, p), fin_linea(&t, p));
+    match orden {
+        c::SUBIR if ini > 0 => {
+            let (desde, _) = bloque(ini - 1);
+            let nuevo = [&t[ini..fin], &[CR], &t[desde..ini - 1]].concat();
+            cambiar(desde, &t[desde..fin], &nuevo);
+            let d = ini - desde;
+            editor::seleccionar(ed, s - d, e - d);
+        }
+        c::BAJAR if fin < t.len() => {
+            let (_, hasta) = bloque(fin + 1);
+            let nuevo = [&t[fin + 1..hasta], &[CR], &t[ini..fin]].concat();
+            cambiar(ini, &t[ini..hasta], &nuevo);
+            let d = hasta - fin;
+            editor::seleccionar(ed, s + d, e + d);
+        }
+        c::DUPLICAR => {
+            let nuevo = [&t[ini..fin], &[CR], &t[ini..fin]].concat();
+            cambiar(ini, &t[ini..fin], &nuevo);
+            let d = fin - ini + 1;
+            editor::seleccionar(ed, s + d, e + d);
+        }
+        c::BORRAR_LINEA => {
+            let (desde, hasta) = if fin < t.len() { (ini, fin + 1) } else { (ini.saturating_sub(1), fin) };
+            cambiar(desde, &t[desde..hasta], &[]);
+            let p = if fin < t.len() { ini } else { inicio_linea(&t, desde) };
+            editor::seleccionar(ed, p, p);
+        }
+        c::ORDENAR_AZ | c::ORDENAR_ZA | c::SIN_REPETIDAS => {
+            let (ini, fin) = if t[ini..fin].contains(&CR) { (ini, fin) } else { (0, if t.last() == Some(&CR) { t.len() - 1 } else { t.len() }) };
+            let mut ls: Vec<&[u16]> = t[ini..fin].split(|&c| c == CR).collect();
+            if orden == c::SIN_REPETIDAS {
+                let mut vistas = std::collections::HashSet::new();
+                ls.retain(|l| vistas.insert(*l));
+            } else {
+                ls.sort_by(|x, y| comparar(x, y));
+                if orden == c::ORDENAR_ZA {
+                    ls.reverse();
+                }
+            }
+            let nuevo = ls.join(&CR);
+            cambiar(ini, &t[ini..fin], &nuevo);
+            editor::seleccionar(ed, ini, ini + nuevo.len());
+        }
+        _ => {}
+    }
+}
+
+/// MAYÚSCULAS, minúsculas o Tipo frase de lo seleccionado o, sin selección, de la línea, como en el idioma de quien lo
+/// usa. Tipo frase: todo en minúsculas salvo la primera letra de cada frase (al principio, tras un punto, una
+/// interrogación o una exclamación y un espacio, y al principio de cada línea).
+fn mayusculas(orden: u16) {
+    use windows_sys::Win32::Globalization::{LCMapStringEx, LCMAP_LINGUISTIC_CASING, LCMAP_LOWERCASE, LCMAP_UPPERCASE};
+    let ed = app().ed.get();
+    let t = texto();
+    let (s, e) = editor::seleccion(ed);
+    let (s, e) = if s == e { (inicio_linea(&t, s.min(t.len())), fin_linea(&t, s.min(t.len()))) } else { (s.min(t.len()), e.min(t.len())) };
+    let mapear = |x: &[u16], f: u32| -> Vec<u16> {
+        if x.is_empty() {
+            return Vec::new();
+        }
+        let mut b = vec![0u16; x.len() * 2 + 8];
+        let n = unsafe { LCMapStringEx(std::ptr::null(), f | LCMAP_LINGUISTIC_CASING, x.as_ptr(), x.len() as i32, b.as_mut_ptr(), b.len() as i32, std::ptr::null(), std::ptr::null(), 0) };
+        b.truncate(n.max(0) as usize);
+        if b.len() == x.len() { b } else { x.to_vec() }
+    };
+    let viejo = &t[s..e];
+    let nuevo = match orden {
+        c::MAYUSCULAS => mapear(viejo, LCMAP_UPPERCASE),
+        c::MINUSCULAS => mapear(viejo, LCMAP_LOWERCASE),
+        _ => {
+            let mut v = mapear(viejo, LCMAP_LOWERCASE);
+            let mut nueva = s == 0 || t[s - 1] == CR || matches!(t.get(s.wrapping_sub(2)..s), Some([p, 32]) if b".?!".iter().any(|&c| *p == c as u16));
+            for i in 0..v.len() {
+                let c = v[i];
+                if nueva && char::from_u32(c as u32).is_some_and(char::is_alphabetic) {
+                    v[i] = mapear(&[c], LCMAP_UPPERCASE).first().copied().unwrap_or(c);
+                    nueva = false;
+                } else if c == CR || (c == 32 && i > 0 && b".?!".iter().any(|&p| v[i - 1] == p as u16)) {
+                    nueva = true;
+                }
+            }
+            v
+        }
+    };
+    if nuevo.len() == viejo.len() && nuevo != viejo {
+        cambiar(s, viejo, &nuevo);
+    }
+    editor::seleccionar(ed, s, e);
 }
 
 /// Lo copiado con formato se pega convertido en Markdown en los .md, salvo dentro de un bloque de código.
@@ -2139,7 +2938,7 @@ pub fn cortar_deshacer() {
 
 pub fn al_cambiar() {
     let a = app();
-    if a.aplicando.get() || a.vista.get() {
+    if a.aplicando.get() || a.vista.get() && !a.editando.get() {
         return;
     }
     if a.vivo.get() {
@@ -2148,6 +2947,12 @@ pub fn al_cambiar() {
         let (s, _) = editor::seleccion(a.ed.get());
         a.marca.set(tras_cambio(a.marca.get(), s.min(a.sel_antes.get())));
         buscar::cambiado();
+        crate::indice::cambiado();
+    }
+    // Lo que la vista previa tiene sin guardar lo lleva vista.rs: ni título ni copia en la nota.
+    if a.vista.get() {
+        crate::vista::cambio();
+        return;
     }
     poner_mensaje("");
     marcar();
@@ -2319,6 +3124,7 @@ fn procesar(anotar: bool) {
     });
     a.nuevo.replace(viejo);
     buscar::cambiado();
+    crate::indice::cambiado();
     a.hay_vallas.set(vallas);
     a.vallas_en.borrow_mut().retain(|&(q, _)| q <= p);
     a.marca.set(tras_cambio(a.marca.get(), p));
@@ -2357,6 +3163,10 @@ fn aplicar(pos: usize, cuanto: usize, texto: &[u16], sel: Option<(usize, usize)>
     poner_mensaje("");
     marcar();
     estado();
+    // Dentro de `aplicando`, al_cambiar no se lo ha dicho a la vista previa.
+    if a.vista.get() {
+        crate::vista::cambio();
+    }
 }
 
 pub fn deshacer() {
@@ -3102,16 +3912,21 @@ fn imagen_de_linea(l: &[u16]) -> Option<PathBuf> {
 
 fn ruta_de_imagen(s: &str, doc: Option<&Path>) -> Option<PathBuf> {
     let (_, resto) = s.trim().strip_prefix("![")?.split_once("](")?;
-    let ruta = resto.strip_suffix(')')?.split(" \"").next()?.trim();
+    let p = ruta_local(resto.strip_suffix(')')?.split(" \"").next()?, doc)?;
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "ico").then_some(p)
+}
+
+/// La ruta de un enlace a un archivo de este PC, relativa a la carpeta del documento o completa (escrita como en un
+/// enlace de HTML: `/` y `%20`). Nada de internet ni de otro equipo de la red que no sea el del documento (abrirla
+/// mandaría a ese equipo las credenciales de Windows).
+fn ruta_local(ruta: &str, doc: Option<&Path>) -> Option<PathBuf> {
+    let ruta = ruta.trim();
     if ruta.is_empty() || ruta.contains(':') && !ruta.chars().nth(1).is_some_and(|c| c == ':') {
         return None;
     }
     let ruta = ruta.replace("%20", " ").replace("%28", "(").replace("%29", ")").replace("%25", "%").replace('/', "\\");
     let p = PathBuf::from(ruta);
-    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "ico") {
-        return None;
-    }
     let p = if p.is_absolute() { p } else { doc?.parent()?.join(p) };
     let p = std::path::absolute(p).ok()?;
     let equipo = |p: &Path| match p.components().next() {
@@ -3970,9 +4785,10 @@ pub fn sangrar(mas: bool) {
     let n = ancho(linea);
     // Las líneas con algo escrito de encima, de la más cercana hacia arriba.
     let encima = || t[..ini.saturating_sub(1)].rsplit(|&c| c == CR).filter(|l| !blanca(l)).take(500);
-    let mut tab = !en_md;
+    let (mut tab, paso_txt) = sangria_del_archivo(&t);
+    tab &= !en_md;
     let paso = if !en_md {
-        0
+        paso_txt
     } else if mas {
         let hermana = encima().take_while(|l| ancho(l) >= n).find(|l| ancho(l) == n);
         // Un elemento de lista baja como mucho un nivel por debajo del de encima: necesita uno del mismo nivel del que
@@ -4004,7 +4820,7 @@ pub fn sangrar(mas: bool) {
                         [vec![b' ' as u16; paso], l].concat()
                     }
                 } else {
-                    let k = if l.first() == Some(&9) { 1 } else { espacios(&l).min(if en_md { paso } else { 4 }) };
+                    let k = if l.first() == Some(&9) { 1 } else { espacios(&l).min(paso) };
                     l[k..].to_vec()
                 }
             })
@@ -4570,7 +5386,8 @@ fn estados_menu(m: HMENU) {
         EnableMenuItem(m, c::PEGAR_TEXTO as u32, activo(pegar));
         EnableMenuItem(m, c::LETRA as u32, activo(!a.vivo.get()));
         EnableMenuItem(m, c::MARCAS as u32, activo(a.vivo.get()));
-        for (id, si) in [(c::AJUSTE, cfg.ajuste), (c::BARRA, cfg.barra), (c::NOCHE, cfg.noche), (c::CORRECTOR, cfg.corrector), (c::MARCAS, cfg.marcas), (c::NUEVOS_MD, cfg.nuevos_md), (c::CONTRARIO, cfg.contrario), (c::COPIA, cfg.copia)] {
+        EnableMenuItem(m, c::INDICE as u32, activo(a.md.get()));
+        for (id, si) in [(c::AJUSTE, cfg.ajuste), (c::BARRA, cfg.barra), (c::NOCHE, cfg.noche), (c::CORRECTOR, cfg.corrector), (c::MARCAS, cfg.marcas), (c::NUEVOS_MD, cfg.nuevos_md), (c::COPIA, cfg.copia), (c::ENCIMA, GetWindowLongW(a.hwnd.get(), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0), (c::INDICE, cfg.indice)] {
             CheckMenuItem(m, id as u32, if si { MF_CHECKED } else { MF_UNCHECKED });
         }
         let cod = match a.cod.get() {
@@ -4604,13 +5421,39 @@ pub fn menu_contextual(lp: LPARAM) {
         }
         (x, y) = (p.x, p.y);
     }
+    // El enlace bajo el clic (o en el cursor, con la tecla de menú), para sus órdenes.
+    let mut pc = POINT { x, y };
+    unsafe { ScreenToClient(a.ed.get(), &mut pc) };
+    let enlace = if lp == -1 {
+        enlace_de(editor::seleccion(a.ed.get()).0)
+    } else {
+        let p = POINTL { x: pc.x, y: pc.y };
+        let c = enviar(a.ed.get(), EM_CHARFROMPOS, 0, &p as *const POINTL as isize).max(0) as usize;
+        enlace_de(c)
+    };
+    let enlace = enlace.filter(|_| !solo_ver());
+    ENLACE_MENU.with(|x| *x.borrow_mut() = enlace.clone());
     unsafe {
         let m = CreatePopupMenu();
+        if let Some(e) = &enlace {
+            anadir(m, c::ENLACE_ABRIR, t.enlace_abrir);
+            anadir(m, c::ENLACE_COPIAR, t.enlace_copiar);
+            if e.md {
+                anadir(m, c::ENLACE_QUITAR, t.enlace_quitar);
+                anadir(m, c::ENLACE_SEPARAR, t.enlace_separar);
+            }
+            raya(m);
+        }
         anadir(m, c::DESHACER, t.deshacer);
+        anadir(m, c::REHACER, t.rehacer);
         raya(m);
-        for (id, s) in [(c::CORTAR, t.cortar), (c::COPIAR, t.copiar), (c::PEGAR, t.pegar), (c::ELIMINAR, t.eliminar)] {
+        for (id, s) in [(c::CORTAR, t.cortar), (c::COPIAR, t.copiar), (c::PEGAR, t.pegar), (c::PEGAR_TEXTO, t.pegar_texto), (c::ELIMINAR, t.eliminar)] {
             anadir(m, id, s);
         }
+        raya(m);
+        submenu(m, menu_lineas(), t.lineas);
+        anadir(m, c::MAS_SANGRIA, t.mas_sangria);
+        anadir(m, c::MENOS_SANGRIA, t.menos_sangria);
         raya(m);
         anadir(m, c::TODO, t.seleccionar_todo);
         estados_menu(m);

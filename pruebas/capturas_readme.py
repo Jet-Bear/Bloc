@@ -28,7 +28,7 @@ for f, res, args in (
 ENUM = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 u32.EnumDesktopWindows.argtypes = [w.HANDLE, ENUM, w.LPARAM]
 WM_COMMAND, WM_CLOSE, EM_SETSEL = 0x111, 0x10, 0xB1
-BUSCAR = 1017
+BUSCAR, INDICE = 1017, 1067
 ANCHO, ALTO = 900, 800
 
 NOTAS = """# Weekend trip
@@ -100,6 +100,8 @@ os.environ["BLOC_SIN_INSTALAR"] = "1"
 os.environ["BLOC_IDIOMA"] = "9"   # inglés
 os.environ["APPDATA"] = dir
 os.environ["BLOC_INI"] = INI = os.path.join(dir, "bloc.ini")
+os.environ["BLOC_SIN_RECORDAR"] = "1"   # N8: cada prueba espera su archivo como lo dejó
+os.environ["BLOC_REGISTRO"] = r"Software\BlocCapturasReadme"
 os.makedirs(salida, exist_ok=True)
 
 
@@ -219,6 +221,8 @@ def trabajo():
         f.write(TEXTO)
     con_bloc(escritorio, notas, 0, lambda v: foto(v, os.path.join(salida, "markdown-light.png")))
     con_bloc(escritorio, notas, 1, lambda v: foto(v, os.path.join(salida, "markdown-dark.png")))
+    con_bloc(escritorio, notas, 1, lambda v: (u32.SendMessageW(v, WM_COMMAND, INDICE, 0), time.sleep(0.8),
+                                              foto(v, os.path.join(salida, "contents-dark.png"))))
 
     def buscando(v):
         u32.SendMessageW(v, WM_COMMAND, BUSCAR, 0)
